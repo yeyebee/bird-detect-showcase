@@ -1,0 +1,45 @@
+# showcase 는 문서·설계 스냅샷만 담음.
+# 실 데이터·바이너리·자격증명은 어떤 형태로도 여기에 두지 않는다.
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 데이터·바이너리 (실수로 옮겨지지 않도록 명시)
+*.pt
+*.onnx
+*.engine
+*.tflite
+*.wav
+*.mp3
+*.mp4
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.zip
+*.tar
+*.tar.gz
+*.pdf
+data/
+artifacts/
+models/
+
+# 자격증명
+*.env
+*.env.*
+!.env.example
+credentials/
+*.pem
+*.key
+id_ed25519*
+id_rsa*

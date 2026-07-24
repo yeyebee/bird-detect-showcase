@@ -1,0 +1,227 @@
+# 데이터셋 (Vision / Audio)
+
+Vision (조류 종 감지) 과 Audio (조류 소리 인식) 두 모달리티를 **협력 라벨링 팀**
+과 함께 반복 라벨링해왔다. 두 프로젝트 모두 원본은 self-hosted Label Studio
+(`<label-studio-host>`) 에 있고, 학습 파이프라인은 LS SQLite 를 직접 read 해서
+YOLO / YAMNet 학습 데이터로 변환한다. 라벨링 API token 이 필요 없어 배치가 단순.
+
+원 저장소 대응:
+- `infra/training/pull_ls_vision.py` — LS Project 6 → YOLO 데이터셋
+- `infra/training/pull_ls_audio.py` — LS Project 5 → wav + segments.csv
+- `infra/training/roll_retrain_vision.sh` — 재학습 원-샷 (pull → train → export → gate)
+- `infra/training/train_yamnet.sh` — YAMNet head fine-tune 원-샷
+- `infra/training/promote_gate.py` — 신 vs 이전 모델 metric 비교 승격 gate
+- `data/ontology/birds.v1.yaml` — 종 ontology (single source of truth)
+
+---
+
+## Vision (LS Project 6)
+
+### 클래스 (7-class 실 배포)
+
+| ID | key | 한글 | 도메인 | 비고 |
+|---|---|---|---|---|
+| 0 | crow | 까마귀 | harmful | |
+| 1 | magpie | 까치 | harmful | |
+| 2 | pigeon | 비둘기 | harmful | |
+| 3 | sparrow | 참새 | harmful | |
+| 4 | bulbul | 직박구리 | harmful | |
+| 5 | others | 기타 | harmful | 위 5종 외 감지 대상 |
+| 6 | safe_bird | 보호종 | safe | 백로/제비/박새 등 (서브카테고리 미분화) |
+
+라벨링 정책은 `rectanglelabels` (박스 + 클래스) 이며, 박스 0 개 submit 이 hard
+negative 로 간주된다 — LS 에서 "새 아님" 이미지를 그대로 완료 처리하면 학습 시
+그 이미지가 라벨 파일 empty 로 복사되어 배경 학습에 사용된다.
+
+### safe_bird 서브카테고리 문제
+
+`safe_bird` 는 원래 "보호 대상 새 전부" 를 한 클래스로 묶었다. 학습 데이터에
+백로 / 제비 / 박새 등 이질적 새들이 한 라벨로 몰리자 v2 학습에서 심각한
+오탐이 발생: **까마귀가 safe_bird 로 분류되어 방제 skip** → 시연 회귀.
+
+원인: safe_bird 클래스가 너무 광범위해 모델이 "이 새는 crow 도 아니고 magpie 도
+아니면 일단 safe_bird" 로 낮은 확신도로 분류. crow 의 검은 실루엣과 safe_bird 의
+일부 어두운 배경/새가 confusing.
+
+임시 fix (2026-07-13, v3):
+
+```bash
+python infra/training/pull_ls_vision.py \
+  --ls-db <LS_SQLITE> --ls-media-root <LS_MEDIA> \
+  --project-id 6 --val-ratio 0.15 --out <OUT> \
+  --exclude-labels safe_bird
+```
+
+`--exclude-labels safe_bird` 는 safe_bird 라벨의 박스를 **drop** 한다. classes.txt
+에서도 빠짐 (nc 감소). 그러나 그 자리의 이미지는 그대로 복사되고 라벨 파일이
+비어 hard negative 로 학습된다 → 그 자리에 crow 오탐 confidence 저하.
+
+v3 은 감지 성능 저조로 롤백, 실 배포는 v4 (7-class) 로 되돌아갔다. 근본 fix 는
+safe_bird 서브카테고리 재라벨링 + 재학습 (백로/제비/박새 등 종별 세분화). 이
+작업이 다음 라벨링 사이클의 최우선 과제.
+
+### 데이터 규모
+
+대략적 규모 (정확 수치는 공개 안 함):
+
+- **원본 이미지**: 수 천 장 (야외 실제 촬영 + 시연 카메라 캡처)
+- **학습/검증**: `--val-ratio 0.15` (해시 기반 결정론적 분할)
+- **hard negative**: 전체의 약 10 ~ 15 % (박스 0)
+- **클래스 불균형**: crow / magpie / pigeon 이 많고 bulbul / others 가 적음
+
+### 학습 파이프라인 (roll_retrain_vision.sh)
+
+원-샷 재학습 흐름:
+
+```
+1) LS project 6 export → images/labels + data.yaml (val ratio 분할)
+2) (옵션) 기존 baseline 과 merge — 데이터 확장 (fine-tune 이 더 안전, 현재 skip)
+3) YOLOv11n 학습 (~/models/yolo-<STAMP>/train/)
+4) best.pt → best.onnx export (Jetson TRT 빌드 준비)
+5) 결과 정리: models/yolo-<STAMP>/{best.pt, best.onnx, metadata.json}
+6) promote_gate.py — 이전 latest 대비 val_map50_95 검증 (tolerance 0.02)
+7) 통과 시 models/yolo-latest → 새 stamp symlink
+```
+
+원 저장소 사용법 (external GPU 노드 `<gpu-node>` 위):
+
+```bash
+bash infra/training/roll_retrain_vision.sh \
+  --in-datasets ~/datasets \
+  --out-models  ~/models \
+  --val-ratio 0.15 \
+  --epochs 100 \
+  --fine-tune-from ~/models/yolo-latest/train/exp/weights/best.pt
+```
+
+### 배포 (수동)
+
+```bash
+scp ~/models/yolo-latest/best.onnx <edge-lan>:/tmp/
+ssh <edge-lan> 'sudo mv /tmp/best.onnx /var/lib/birddetect/models/vision-r1.onnx && \
+                sudo ~/bird-detect/infra/scripts/build_trt_engine.sh \
+                     /var/lib/birddetect/models/vision-r1.onnx'
+ssh <edge-lan> 'sudo systemctl restart birddetect'
+```
+
+- 5+ class TRT engine 은 **FP32 필수** — FP16 sigmoid 채널이 dynamic range 밖에서
+  saturate 하는 회귀를 confidence 0.012 vs 정상 0.94 로 박제한 이력이 있음.
+
+---
+
+## Audio (LS Project 5)
+
+### 클래스 (12-class head)
+
+12 클래스 head 라벨. 조류 종 콜(약 6 종) + non-event (기계음/바람/비/사람 목소리/
+무음/기타). 세그먼트 라벨링 (시간 구간) 이라 파일 자체보다 각 세그먼트가 학습 단위.
+
+### 파일 구조 (export)
+
+```
+<out>/
+  wav/<task_id>_<orig_name>.wav
+  segments.csv                          (task_id, wav_relpath, start_sec, end_sec, label, annotator, updated_at, annotation_id)
+  classes.txt                            (LS label_config 순서 = cls_id 인덱스)
+```
+
+`segments.csv` 는 종별 클립 추출 / balanced batch 샘플링에 그대로 소비된다.
+
+### 학습 (YAMNet head fine-tune)
+
+- **YAMNet base** (43 MB TFLite, freeze) → 1024-dim embedding
+- **Dense head** (Dense(256, ReLU) → dropout(0.3) → softmax(N)) 만 fine-tune → ONNX export
+- 종별 300+ 클립 목표, non-event (농기계/바람/비/사람 목소리/무음) 도 동량으로 라벨링
+
+`train_yamnet.sh` 원-샷:
+
+```
+1) LS project 5 export → segments.csv + wav/
+2) YAMNet embedding 추출 + Dense head 학습
+3) head.onnx + labels.txt + metadata.json 저장
+4) promote_gate.py — 이전 latest 대비 final_val_accuracy 검증
+5) 통과 시 ~/models/yamnet-latest 새 stamp symlink
+```
+
+### 필드 녹음 acoustic 미스매치
+
+Audio 데이터는 야외 필드 녹음 위주로 수집되었다. 학습 → 시연장 스피커 재생 이라는
+acoustic 도메인 미스매치가 존재:
+
+- 야생 콜: **원거리** (감쇠 + 반향), **자연 배경음** (바람/나뭇잎/곤충)
+- 시연장 재생: **근거리 스피커**, **실내 반향**, **HVAC / 사람 목소리 배경**
+
+이 미스매치는 시연 환경에서 recall 을 떨어뜨린다. 시연장에서 직접 녹음한 augment
+클립을 다음 사이클에서 추가하는 것이 실효적 개선.
+
+---
+
+## Ontology 매핑 (birds.v1.yaml)
+
+vision / audio 두 모달리티는 학습 시점에는 각자 독립적으로 라벨링된다 (LS Project
+6 vs 5). 배포 시점에서는 두 모델의 출력을 같은 `species.id` 로 정렬해 late fusion
+가능하게 한다.
+
+```yaml
+species:
+  - id: 0
+    key: crow
+    kr: 까마귀
+    domain: harmful_bird
+    vision_cls_id: 0
+    audio_class_key: null            # audio 미학습이면 null
+    color: "#1f2937"
+    display_order: 2
+    predator_sound: bird_alert_crow.mp3
+```
+
+원칙:
+
+- **perception 은 객관적 종 분류만 출력**. 도메인 라벨(harmful/safe) 은 정책 레이어가
+  결정 (species_active 정책 테이블).
+- `vision_cls_id` / `audio_class_key` 는 모달리티별 독립 학습 모델의 출력 인덱스.
+  ontology 는 같은 `species.id` 로 두 모달리티를 연결 (late fusion 공유 키).
+- 종 추가/삭제/도메인 변경 시 `ontology_version` bump. DB `fusion_matches.ontology_version`
+  FK 로 역추적 (KOLAS 데이터 무결성).
+
+---
+
+## Promote Gate (metric 회귀 방지)
+
+새 학습 산출물이 이전 latest 대비 성능이 하락하면 latest symlink 를 갱신하지 않는다.
+
+```
+python infra/training/promote_gate.py \
+  --kind vision \
+  --new  ~/models/yolo-<STAMP>/metadata.json \
+  --prev ~/models/yolo-latest/metadata.json
+```
+
+정책:
+
+- **vision**: `val_map50_95` (없으면 `map50_95` / `final_val_map50_95` fallback)
+- **audio**: `final_val_accuracy`
+- **tolerance**: default 0.02 (2 %p). `delta < -tolerance` 이면 exit 1 (승격 실패,
+  배포 skip).
+- 이전 파일이 없거나 필드가 없으면 승격 (첫 학습 / 스키마 변경).
+
+배포 파이프라인은 gate 실패 시 stamp 디렉토리를 남기되 `latest` 로는 승격하지 않아
+운영 배포는 이전 모델 유지.
+
+---
+
+## 협력 라벨링 팀
+
+두 프로젝트 모두 정규 라벨링 팀과 협업. 역할 분담:
+
+- **1차 라벨링**: 박스 + 클래스 (vision) / 세그먼트 + 클래스 (audio)
+- **2차 검수**: 경계 케이스 재확인, hard negative 후보 추가 표시
+- **재학습 사이클 리뷰**: 오탐 케이스를 재라벨링 대기열에 등록
+
+라벨링 규모가 커지면서 자동 툴링 개선:
+
+- **LS URL-encoded 파일명 처리** (`pull_ls_vision.py::_image_source`) — 한글 파일명
+  `%EC%B0%B8%EC%83%88_29.jpg` 를 `unquote()` 로 raw UTF-8 로 복원.
+- **결정론적 train/val 분할** — task_id 해시 (MD5 앞 8자) 로 안정적 재현. 같은
+  task 는 재실행 시에도 동일한 split.
+- **cancelled annotation skip** (default) — `--include-cancelled` 로만 포함.

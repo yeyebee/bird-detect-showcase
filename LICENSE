@@ -1,0 +1,34 @@
+MIT License
+
+Copyright (c) 2026 yeyebee
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+주의사항:
+
+이 저장소는 실 개발 저장소가 아닌 아키텍처·설계 스냅샷입니다. 실 하드웨어
+(Jetson · Arduino Mega · PTZ · 레이저 · USB 카메라·마이크) 와 학습 데이터셋
+(협력 라벨링 팀 기여) 없이는 시스템을 재현할 수 없습니다.
+
+800mW 녹색 레이저는 IEC 60825-1 기준 Class 4 로 분류되며, 직시 시 실명
+위험이 있습니다. 국내에서는 공항시설법 등 관련 규제를 준수해야 합니다.
+본 문서의 어떤 내용도 안전 규제 회피를 목적으로 하지 않으며, 소프트웨어
+관점의 설계·회고를 공유하기 위함입니다.
