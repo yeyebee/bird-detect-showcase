@@ -11,7 +11,13 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 
 > 이 저장소는 **실 개발 저장소의 스냅샷** 입니다. 클론해서 그대로 돌리는 튜토리얼은
 > 아니며, 설계 결정·구현 회고를 참조·인용하기 위한 공개판입니다.
-> 릴리스 태그: `v1.0-blog`.
+> 릴리스 태그: `v1.1-blog` (2026-11 갱신). 블로그 원문 시점의 스냅샷은 `v1.0-blog`
+> (2026-07) 로 남아 있습니다.
+
+**v1.1 에서 바뀐 것** — 제어 MCU 를 Arduino Mega 에서 ESP32-S3 제어보드로 교체,
+추론 입력 640 → 1280, 비전 모델 r4 → r6, 연속 녹화·보존·이관, contrast AF 재설계,
+평가 도구와 대시보드 통합 시험. 한 장 요약은
+[`docs/changes-v1.1.md`](./docs/changes-v1.1.md).
 
 ---
 
@@ -20,10 +26,11 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 ### 하드웨어 스택
 
 - **컴퓨트**: Jetson Orin Nano Super 8 GB (JetPack 6.x)
-- **센싱**: USB 3.0 카메라 (하드웨어 최대 1920×1080 30 fps, 파이프라인은 640×640 5–15 fps 로 다운샘플·리사이즈), USB 마이크 (16 kHz mono 캡처 — YAMNet 입력 규격)
-- **PTZ**: RS-485 Pelco-D 돔 카메라 (USB-RS485 동글 직결)
-- **모터·엔드스탑·레이저 스위칭**: Arduino Mega 2560 (USB-CDC, `bd-mega-stepper` 펌웨어)
-  - 줌·포커스 STEP/DIR × 2, 엔드스탑 × 4, 레이저 PWM (D8, Timer2 ~490 Hz)
+- **센싱**: USB 3.0 카메라 (하드웨어 최대 1920×1080 30 fps, 추론 입력은 1280×1280 letterbox · 5 fps — v1.0 은 640×640), USB 마이크 (16 kHz mono 캡처 — YAMNet 입력 규격)
+- **제어보드**: ESP32-S3 (USB 시리얼, `esp32s3-ctrl` 펌웨어) — 협력 하드웨어 팀 제작
+  - 줌·포커스 스텝모터 × 2, 끝단 스위치 × 4, 레이저 PWM (LEDC 1 kHz), RS-485
+  - v1.0 은 Arduino Mega 2560 리그 (`bd-mega-stepper` 펌웨어)
+- **PTZ**: RS-485 Pelco-D 돔 카메라 — 제어보드가 중계 (v1.0 은 USB-RS485 동글 직결)
 - **자극기**: 800 mW 녹색 레이저 (constant-current driver, PWM dimming),
   액티브 스피커 (천적음·경보음)
 - **네트워크**: 이더넷 → Wi-Fi client → AP fallback (3-tier)
@@ -36,7 +43,8 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 | 추론 (vision) | YOLOv11n → ONNX → **TensorRT (FP32)** | 5+ class sigmoid 회귀 방지 (FP16 saturate) |
 | 추론 (audio) | **YAMNet 임베딩 + Dense head (ONNX)** | pretrained 임베딩 + 소량 head 만 fine-tune |
 | 트래커 | ByteTrack (ultralytics 내장) | 다수결 종 안정화 + track_id 기반 마리 수 |
-| MCU 펌웨어 | Arduino Mega + PlatformIO C++17 | 하드 리얼타임 (STEP 펄스 μs) + watchdog |
+| MCU 펌웨어 | ESP32-S3 + PlatformIO (v1.0: Arduino Mega) | 스텝 펄스·끝단 검사·watchdog 을 호스트와 분리 |
+| 녹화 | ffmpeg libx264 서브프로세스 | 연속 녹화 + 7 일/80 GB 롤링 보존 |
 | IPC 로컬 | POSIX SHM (frame) + ZMQ msgpack (event) | 큰 데이터 zero-copy, 이벤트 broadcast |
 | IPC 추론 | gRPC (UDS local / TCP remote) | transport-agnostic — 로컬↔외부 GPU 오프로딩 코드 동일 |
 | Web API | FastAPI + WebSocket + MJPEG | 라이브 상태·프리뷰·PTZ·wifi 관리 통합 |
@@ -69,15 +77,17 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 │         └─ AudioBridge: 종별 predator sound 매핑 + 4-gate cooldown   │
 └──────────────────────────────────────────────────────────────────────┘
        │
-       └─ 하드웨어 액추에이터: bd-control → Mega hwlink (USB-CDC)
-                                          → PTZ Pelco-D (RS-485)
+       └─ 하드웨어 액추에이터: bd-control → 제어보드 hwlink (USB 시리얼)
+                                               ├─ 스텝모터 · 레이저
+                                               └─ PTZ Pelco-D (보드가 RS-485 로 중계)
                                           → 스피커 (ALSA dsnoop, mic 와 공유)
 ```
 
 - **경계 원칙**: `perception` 은 프레임을 만지지 않음(박스 좌표만). `control` 은
   policy 만 결정하고 액추에이터 호출은 얇게. `recorder` 는 저장만.
-- **장애 격리**: 추론 SEGV 가 레이저 ON 을 유지한 채 멈추는 시나리오는 Mega 의
-  자율 keepalive watchdog (2 s) 로 차단.
+- **장애 격리**: 추론 SEGV 가 레이저 ON 을 유지한 채 멈추는 시나리오는 제어보드의
+  자율 keepalive watchdog (2 s) 로 차단. PTZ 도 이동 명령 뒤 20 초 동안 새 명령이
+  없으면 보드가 스스로 정지시킨다 (v1.1).
 
 ---
 
@@ -103,6 +113,21 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 - **호스트 볼륨 원칙**: `data/ontology`, `data/sounds`, `models/` 는 컨테이너 이미지에
   포함하지 않음. host `/var/lib/birddetect/` 볼륨으로 별도 sync (rebuild 후에도 유지).
 
+v1.1 에서 더한 결정:
+
+- **프레임 규약을 지켜 MCU 를 바꿨다**: hwlink 바이너리 프레임을 유지하고 `PTZ_RAW`
+  하나를 더했다. 호스트 쪽 변경은 PTZ writer 하나였다.
+- **입력 해상도가 먼저**: 프레임에서 25×30 px 인 새는 640 입력으로는 임계값을 내려도
+  안 잡혔다. 같은 가중치의 1280 엔진은 잡았다 (p50 22 → 67 ms, 5 fps 예산 안).
+- **검증 점수보다 운영 입력**: 검증 mAP50 이 가장 높은 r5 는 배경을 새로 잡는 회귀가
+  있어 배포하지 않았다. 원인 클래스를 덜고 현장 배경 음성을 넣은 r6 를 배포했다.
+- **AF 는 한 방향 접근 + 관측 기반 도착 판정**: 초점 폭이 100 스텝 미만인데 반전
+  유격이 500 스텝을 넘었다. 유격을 보정하지 않고 경로에서 뺐다.
+- **지우는 주체는 하나**: 녹화 보존은 recorder 의 7 일/80 GB 스윕만 맡는다. 옛
+  타이머와 같이 돌다 녹화본을 잃었다.
+- **시험 절차는 서버가 쥔다**: 통합 시험은 설정 변경·재생·복구를 서버가 하고, 횟수는
+  실제 건수 그대로 기록한다.
+
 ---
 
 ## 저장소 안내
@@ -113,7 +138,10 @@ PTZ·800 mW 녹색 레이저·스피커(천적음) 로 방제하는 시스템의
 apps/                 실행 프로세스 (capture / inference / perception / audio /
                                     control / recorder / api / fusion)
 packages/             공유 라이브러리 (bd_messages / bd_storage / bd_telemetry ...)
-firmware/mega-stepper Arduino Mega 펌웨어 (PlatformIO, C++17)
+firmware/esp32s3-ctrl ESP32-S3 제어보드 펌웨어 (PlatformIO) — 운영
+firmware/mega-stepper Arduino Mega 펌웨어 (PlatformIO, C++17) — v1.0 리그
+tools/eval/           녹화본 평가 도구 (박스 영상 · 검토 시트 · 지연 집계)
+tools/field/          현장 재생 시험 도구
 infra/jetson/         compose, systemd, network fallback, kiosk autostart
 infra/training/       LS 라벨 pull + YOLO/YAMNet 학습 + promote gate
 data/ontology/        종 ontology yaml (single source of truth)
@@ -125,12 +153,20 @@ docs/                 설계·회고·시연 준비 문서
 - 이 `README.md` — 프로젝트 정체성 + 시스템 개요
 - `blog-post.md` — 3 개월 개발 회고 (아키텍처·회귀·시연)
 - `docs/architecture.md` — 8-프로세스 파이프라인 · ZMQ 토폴로지 · Docker + systemd · SQLite 스키마 진화
-- `docs/perception.md` — YOLOv11n + TRT FP32 · label_map 진화 (r1 → r4) · safe_bird 오탐 회귀 서사
+- `docs/perception.md` — YOLOv11n + TRT FP32 · label_map 진화 (r1 → r6) · safe_bird 오탐 회귀 서사 · 입력 1280 전환
 - `docs/audio.md` — YAMNet base + head · AudioBridge 4-gate · 회귀 5종 · 3-layer debug 인프라
 - `docs/control.md` — PTZ Pelco-D · Laser CW / Blink · Manual override · Cooldown / Keepalive
 - `docs/network.md` — LAN → Wi-Fi → AP fallback · NM dispatcher · veth 오판 회고
 - `docs/datasets.md` — 7-class vision + 12-class audio · 라벨링 정책 · 재학습 자동화
-- `firmware/README.md` — Mega D8 CMD_SET_LASER 프로토콜 · Keepalive watchdog · Emergency 상태
+- `firmware/README.md` — (v1.0 리그) Mega D8 CMD_SET_LASER 프로토콜 · Keepalive watchdog · Emergency 상태
+
+v1.1 에서 추가:
+
+- `docs/changes-v1.1.md` — v1.0 이후 석 달의 변경 한 장 요약 · 새 회귀 목록 · 남은 과제
+- `firmware/esp32s3-ctrl.md` — ESP32-S3 제어보드 펌웨어 · 끝단 스위치 규칙 · PTZ 중계와 dead-man · 보드 교체 회고
+- `docs/autofocus.md` — 초점 곡선 실측 · 100/25 스텝 스윕 · 한 방향 접근 · 도착 판정
+- `docs/recorder.md` — libx264 연속 녹화 · 7 일/80 GB 보존 · PC 이관 · 회귀 3 종
+- `docs/evaluation.md` — 녹화본 평가 도구 · 대시보드 10 차시 통합 시험의 절차와 판정 규칙 (측정값 없음)
 
 ### 이 저장소에 포함되지 않은 것
 
@@ -138,6 +174,8 @@ docs/                 설계·회고·시연 준비 문서
 - 라벨링 데이터 (LS 원본 이미지·오디오)
 - 자격증명 (환경변수 값, 인증서, tunnel token, AP password 등)
 - 대상 지역/파트너/개인 식별 정보
+- 제어보드의 회로·핀맵 (보드 설계 측 자료)
+- 시험 측정값과 시험용 영상·음원
 
 ---
 
@@ -165,7 +203,7 @@ MIT License. `LICENSE` 파일 참조.
 이 프로젝트의 설계·구현을 참고하실 경우 아래처럼 인용해 주시면 감사합니다.
 
 ```
-Bird Detect — 엣지 AI 조류 방제 시스템 (showcase snapshot, v1.0-blog, 2026-07).
+Bird Detect — 엣지 AI 조류 방제 시스템 (showcase snapshot, v1.1-blog, 2026-11).
 개인 상생 프로젝트, 협력 라벨링 팀 지원.
 ```
 

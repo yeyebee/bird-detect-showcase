@@ -6,6 +6,11 @@
 스피커(subprocess) 로 밀어낸다. 모든 명령은 `control.command` (CommandLog) 로
 다시 발행되어 recorder 가 SQLite 에 정량 로그로 적재한다.
 
+> **v1.1 (2026-11).** 제어 MCU 가 Arduino Mega 에서 ESP32-S3 제어보드로 바뀌었다.
+> 본문의 "Mega" 는 v1.0 시점 기록이고, policy · keepalive · blink · cooldown · manual
+> 규칙은 그대로 유효하다. 바뀐 것은 문서 끝의
+> [v1.1 절](#v11--제어보드-교체-뒤-바뀐-것) 에 모았다.
+
 원 저장소 대응:
 - `apps/control/src/bd_control/pipeline.py` — SUB → policy → actuator dispatch
 - `apps/control/src/bd_control/policy.py` — ControlPolicy / ControlDecision
@@ -50,6 +55,11 @@
 동글에 pyserial 로 직결하며 응답이 없는 write-only 링크라 `SerialWriter` Protocol
 로 추상화한다 (`base.py`).
 
+v1.1: 이 추상화 덕에 PTZ 경로 교체가 writer 하나였다. `PySerialWriter` (직결) 옆에
+`HwLinkSerialWriter` 를 두었고, 이 writer 는 같은 7 바이트 프레임을 hwlink `PTZ_RAW`
+로 싸서 제어보드에 보낸다. 보드가 RS-485 로 내보낸다. `PelcoDPTZActuator` 는 한 줄도
+바뀌지 않았다.
+
 프레임 (7 byte):
 
 ```
@@ -83,7 +93,7 @@
 
 | 구현 | 용도 | 트리거 경로 |
 |---|---|---|
-| `HwLinkLaserActuator` | **운영 권장** | bd_hwlink → Mega D8 (Timer2 ~490 Hz PWM) |
+| `HwLinkLaserActuator` | **운영 권장** | bd_hwlink → Mega D8 (Timer2 ~490 Hz PWM) · v1.1: 제어보드 LEDC 1 kHz |
 | `GPIOPWMLaserActuator` | Jetson 40-pin 직접 PWM 대체 | Jetson.GPIO PWM 채널 |
 | `MockLaserActuator` | 단위 테스트 (결정론) | 인메모리 history |
 
@@ -227,6 +237,62 @@ recorder / api 가 SUB. SQLite `command_log` 테이블에 적재.
 - `response_time_ms` = (execution_ts_ns - command_ts_ns) / 1e6
 - `pwm_value` (laser 관련), `target_x/y` (PTZ 관련), `track_id` (event 연결)
 - `error` — actuator 예외 문자열. 시리얼 두절도 pipeline 은 계속 동작 (로그만)
+
+---
+
+## v1.1 — 제어보드 교체 뒤 바뀐 것
+
+펌웨어 쪽은 [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md). 여기는
+호스트(bd-control)에서 달라진 것만 적는다.
+
+### 시리얼 장치가 하나가 됐다
+
+v1.0 은 PTZ 용 RS-485 와 MCU 용 USB-CDC 를 따로 열었다. v1.1 은 제어보드 링크
+하나다. 스텝모터·레이저·PTZ 가 같은 hwlink 클라이언트를 공유하고, 클라이언트 안의
+락이 요청-응답을 직렬화한다. "시리얼 유일 owner" 원칙은 장치가 줄어 더 단순해졌다.
+
+부작용도 있다. PTZ 프레임이 이제 ACK 를 받는 요청이 됐다. write-only 였던 v1.0 과
+달리 보드가 응답하지 않으면 PTZ 호출이 타임아웃까지 기다린다. 그래서 전송 유실을
+세어, 5 회 연속이면 프로세스를 끝내고 컨테이너 재시작 정책에 넘긴다.
+
+### 레이저 — 호스트는 "클수록 밝다" 만 안다
+
+보드의 출력 회로는 반전(LOW = 켜짐)이고 PWM 은 LEDC 1 kHz 다. 반전은 펌웨어가
+처리한다. 호스트의 `HwLinkLaserActuator`, keepalive, blink, cooldown, manual 은 그대로다.
+
+현장에서 "수동 ON 인데 안 켜진다" 는 문의가 있었다. 순서대로 본 것:
+
+1. KV 의 `laser.pwm` 과 수동 상태 — 설정이 들어갔는가.
+2. 보드가 보고하는 `laser_duty` — 명령이 보드까지 갔는가.
+3. 둘 다 맞으면 출력 경로는 정상이다. 남은 것은 밝기다.
+
+실제 원인은 3 번이었다. 낮은 duty 는 낮에 거의 보이지 않는다. 잠금은 어느 층에도
+없었다. 이 과정에서 눈으로 본 두 번의 결과만으로 "최대 duty 에서만 켜진다" 고
+단정했다가 틀렸다. 회로 동작을 관찰 두 번으로 결론짓지 않는다.
+
+### 보드 상태 폴링
+
+`ControlPipeline` 이 1 초마다 `GET_STATUS` 를 보내 결과를 KV `mcu.status` 에 쓴다.
+실패도 기록한다 (`error` 필드). bd-api 는 이 KV 를 읽어 대시보드에 낸다. 시리얼을
+여는 프로세스를 늘리지 않고 보드 상태를 UI 까지 올리는 방법이다.
+
+### 스텝모터 조그와 AF
+
+`StepperActuator` Protocol 뒤에 `HwLinkStepperActuator` 가 있다. 대시보드의 조그
+버튼과 AF 가 같은 경로를 쓴다. AF 는 [`autofocus.md`](./autofocus.md).
+
+AF 는 수십 초가 걸리는 긴 동작이라 도중에 중단 요청을 받을 수 있게 했다
+(`AfAborted`). 진행 상태와 중단 사유는 KV `af.status` 로 나간다.
+
+### 안전 계층은 한 겹 더
+
+| 층 | v1.0 | v1.1 |
+|---|---|---|
+| 호스트 종료 시 safe state | 있음 | 있음 |
+| 펌웨어 레이저 keepalive (2 s) | 있음 | 있음 |
+| 펌웨어 전체 워치독 (30 s) | 있음 | 있음 (PTZ 정지 포함) |
+| 펌웨어 PTZ dead-man (20 s) | **없음** | 있음 |
+| 끝단 스위치 | 닿으면 즉시 정지 | 즉시 정지 + 이탈 실패·반대편 감지·최대 이동량 초과 시 fault → 비상 |
 
 ---
 

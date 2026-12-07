@@ -1,5 +1,10 @@
 # bd-mega-stepper (Arduino Mega 2560 펌웨어)
 
+> **v1.1 (2026-11): 이 문서는 이전 리그의 기록이다.** 운영 보드는 2026-10 에
+> ESP32-S3 제어보드로 바뀌었다. 현행 펌웨어는 [`esp32s3-ctrl.md`](./esp32s3-ctrl.md).
+> 프레임 규약, 2 초 레이저 keepalive, 30 초 워치독, 비상 상태 모델은 이 문서의 것을
+> 그대로 이어받았으므로 설계 근거로는 여전히 유효하다.
+
 Jetson Orin Nano 에서 **하드 리얼타임 책임** 과 **fail-safe 액추에이터** 만 분리한
 Arduino Mega 2560 펌웨어. Jetson 이 hang / 재기동 / 빌드 중이라도 laser 방치,
 스텝모터 과주행, endstop 미검지 같은 물리적 사고를 firmware 가 자율 차단한다.
@@ -26,6 +31,9 @@ Mega 결정 이력:
 - 2026-05-24: RP2040 펌웨어 506줄 작성 (PIO STEP pulse, USB-CDC)
 - 2026-06-04: **Mega 로 회귀** — 책임이 stepper / endstop / watchdog / laser 로 좁아져
   Mega SW timer 정밀도 충분. 사용자 익숙도 우위 (개발/디버깅/교체 비용 낮음).
+- 2026-10: **ESP32-S3 제어보드로 전환** — 협력 하드웨어 팀이 스텝모터 2축·끝단 스위치·
+  레이저 출력·RS-485 를 한 장에 올린 보드를 만들었다. 브레드보드 결선을 없애는 것이
+  목적이었고, MCU 종류는 그 보드를 따랐다. 호스트 프레임 규약은 유지했다.
 
 ## 책임 (Single Responsibility)
 

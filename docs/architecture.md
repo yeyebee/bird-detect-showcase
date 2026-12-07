@@ -1,8 +1,13 @@
 # Architecture
 
-Jetson Orin Nano + Arduino Mega + USB 카메라·마이크 + Pelco-D PTZ + 800 mW 녹색 레이저.
+Jetson Orin Nano + 제어 MCU + USB 카메라·마이크 + Pelco-D PTZ + 800 mW 녹색 레이저.
 개인 상생 프로젝트로 진행 중인 **KOLAS 인증 준비 조류 방제 시스템** 의 실제 운영 코드
 설계 스냅샷.
+
+> **v1.1 (2026-11) 표시에 대해.** 본문은 v1.0(2026-07) 시점의 기록이다. 그 뒤 바뀐
+> 곳에는 `v1.1:` 로 시작하는 줄을 달았다. 가장 큰 변화는 제어 MCU 가 Arduino Mega
+> 에서 ESP32-S3 제어보드로 바뀌고 PTZ 가 그 보드를 거치게 된 것, 추론 입력이 1280 이
+> 된 것, 연속 녹화가 생긴 것이다. 전체 목록은 [`changes-v1.1.md`](./changes-v1.1.md).
 
 읽어야 할 것:
 - 왜 8 개 프로세스로 나눴는가 (그리고 왜 이게 하나의 파이썬 프로세스보다 유지 가능한가)
@@ -31,6 +36,10 @@ Jetson Orin Nano 8 GB · 15 W 모드 기준:
 | perception | IoU greedy tracker + policy | ≤ 5 ms |
 | control | Pelco-D over RS-485 + Mega USB-CDC | 20–80 ms (기계 지연) |
 
+v1.1: 추론 입력을 1280×1280 으로 올렸다. inference 실측은 p50 67 ms / p95 82 ms 로
+표의 예산을 넘지만, 운영 프레임률이 5 fps 라 프레임 간격(200 ms) 안에 들어온다.
+작은 새를 잡는 쪽을 택했다 ([`perception.md`](./perception.md)).
+
 ### 원격지 무인 운영
 
 24 시간 켜 두는 것을 전제로 설계. 그래서:
@@ -38,6 +47,8 @@ Jetson Orin Nano 8 GB · 15 W 모드 기준:
 - **runtime 튜닝은 재시작 없이** — 슬라이더 · 종별 토글 · 클립 저장 스위치는 SQLite KV 로
   runtime_state 에 반영, 매 프레임 조회
 - **디스크는 로테이션** — 로그 (json-file 30 MB × 3), 클립 (daily rotate systemd timer)
+  - v1.1: 클립 로테이션은 recorder 안의 7 일 / 80 GB 보존 스윕으로 옮겼고, systemd
+    타이머는 껐다. 두 정책이 같이 돌다 녹화본을 잃은 경위는 [`recorder.md`](./recorder.md).
 - **네트워크 fallback** — LIVE LAN 이 죽으면 dispatcher hook 이 백업 AP 로 자동 전환
 
 ### 하드웨어 통합
@@ -47,6 +58,10 @@ Jetson Orin Nano 8 GB · 15 W 모드 기준:
 - `/dev/snd` — USB mic + USB DAC/speaker (ALSA)
 - `/dev/ttyTHS1` — Pelco-D PTZ 컨트롤러 (RS-485)
 - `/dev/ttyCH341USB0` — Arduino Mega (USB-CDC, 레이저 릴레이 + stepper)
+
+v1.1: 시리얼 장치는 **하나**로 줄었다. ESP32-S3 제어보드가 스텝모터·레이저와 함께
+RS-485 를 갖고 있어, PTZ 프레임도 같은 USB 링크로 보내면 보드가 중계한다. 단일 owner
+규칙은 그대로고 owner 도 여전히 bd-control 이다.
 
 각 디바이스는 **단일 owner 컨테이너** 에만 mount. 시리얼 conflict 를 실제로 겪은 뒤 (bd-api
 와 bd-control 이 같은 PTZ 를 동시에 열어 명령 순서가 섞임) 확정된 규칙.
@@ -77,6 +92,8 @@ bd-audio       마이크 → YAMNet+head → SoundEvent (선택)
 bd-control     Pelco-D PTZ + Arduino Mega 레이저 (선택)
 bd-*-firmware  Arduino Mega (자율 watchdog 포함, 별도 MCU)
 ```
+
+v1.1: 마지막 두 줄의 MCU 는 ESP32-S3 제어보드다. 프로세스 구성은 그대로다.
 
 Core 5 개는 필수, `audio` · `control` 은 compose profile 로 옵션.
 
@@ -174,6 +191,10 @@ api ── audio.event(predator_sound) ─→ recorder (능동 재생 로그)
 - 프레임 링버퍼 (SHM attach) 유지 → target 발생 시 **pre/post-roll mp4** 저장
 - `runtime_state.recorder.clips_enabled` KV 토글로 실 mp4 저장 on/off (UI 재시작 없이)
 - `track_lost` 를 소비해 최근 명령의 `chase_outcome` 을 `success`/`still_present` 마킹
+- v1.1: 이벤트 클립과 별개로 **연속 녹화**(5 분 세그먼트)를 한다. 인코더는 ffmpeg
+  libx264 서브프로세스, 보존은 7 일 / 80 GB 롤링이다. 공유 메모리는 이름을 캐시하지
+  않고 프레임마다 attach 한다 (capture 재시작 뒤 정지 화면을 녹화하던 회귀).
+  상세는 [`recorder.md`](./recorder.md)
 
 ### bd-api
 - FastAPI · lifespan 안에서 HeartbeatMonitor · WSBridge · AudioBridge 시작
@@ -181,11 +202,18 @@ api ── audio.event(predator_sound) ─→ recorder (능동 재생 로그)
 - **PTZ 는 단일 owner 원칙** — bd-api 는 시리얼을 열지 않음. 운영자 수동 명령은
   `control.command.manual` 로 PUB, bd-control 이 owner
 - `/dev/snd` mount + `asound.conf` bind — dsnoop 로 bd-audio 와 마이크 shared read
+- v1.1: 원격 시연용 동기화 스트림 `/stream/sync.mjpeg` 추가. 프레임을 고정 시간
+  붙들었다가 같은 순번의 탐지 결과와 한 파트로 묶어 보낸다. 영상과 박스가 다른 경로로
+  도착해 어긋나던 문제를 없앤다
+- v1.1: 보드 상태·AF 상태·방제 반응 시간·통합 시험 패널 추가. 모두 KV 또는 DB 를
+  읽기만 한다. 시리얼을 여는 프로세스는 늘지 않았다
 
 ### bd-audio
 - USB mic → `SoundDeviceSource` (PortAudio) → `YAMNetOnnxClassifier` → `AudioPipeline`
 - 결과를 `SoundEvent` 로 PUB (threshold 통과 시 + debug probe 5 초마다)
 - ALSA default 를 `hw:0,0` 로 고정하는 `asound.conf` 를 bind mount 해야 안정 동작
+  - v1.1: 카드 **번호**가 아니라 **이름**으로 지정한다. USB 장치를 꽂는 순서에 따라
+    번호가 밀려 다른 장치를 여는 회귀가 있었다
 - 상세는 `audio.md`
 
 ### bd-control
@@ -193,11 +221,17 @@ api ── audio.event(predator_sound) ─→ recorder (능동 재생 로그)
 - SUB `control.command.manual` (bd-api 발) → 수동 PTZ (같은 시리얼)
 - Arduino Mega USB-CDC → 레이저 릴레이 (blink 모드) + stepper
 - 자동/수동 mediation 은 KV `ptz_auto_mode` (5 s TTL 캐시) 로 조회
+- v1.1: PTZ writer 가 시리얼 직결에서 hwlink `PTZ_RAW` 로 바뀌었다 (보드가 RS-485 로
+  중계). contrast AF 루프와 1 초 주기 보드 상태 폴링(`mcu.status` KV)이 추가됐다.
+  전송 유실이 5 회 연속되면 스스로 종료해 컨테이너 재시작 정책에 복구를 맡긴다
 
 ### Arduino Mega firmware
 - Jetson keepalive 를 **2 s** 안에 받지 못하면 **자율 watchdog** 이 레이저 강제 OFF
   (호스트 hang 시 레이저 방치 회귀 fix). 호스트는 매 1 s 재발송 → 안전 마진.
 - 부팅 즉시 레이저 pin OFF (전원 인가 순간 GPIO float 방지)
+- v1.1: ESP32-S3 제어보드 펌웨어로 교체. 위 두 규칙은 그대로 옮겼고, PTZ 중계와
+  PTZ dead-man(이동 뒤 20 초 무명령이면 보드가 정지 프레임 전송)이 더해졌다.
+  상세는 [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md)
 
 ---
 
@@ -258,7 +292,7 @@ WAL 을 고른 이유:
 - **파일 하나** — SD 카드 백업/이전이 `cp` 한 줄
 - **KOLAS 감사 시나리오** — 감사관에게 파일 하나 넘겨주면 종료
 
-### 스키마 진화 (8 마이그레이션)
+### 스키마 진화 (v1.0 까지 8 마이그레이션, v1.1 에서 11)
 
 | ver | 추가 |
 |---|---|
@@ -270,6 +304,9 @@ WAL 을 고른 이유:
 | v6 | `clips.feedback` (운영자 정탐/오탐 태깅 — 재학습 입력) |
 | v7 | `runtime_state` KV (PTZ 자동 모드, 클립 저장, 슬라이더 값 등 범용) |
 | v8 | `control_commands.chase_outcome`/`track_id` (방제 → track_lost 매칭) |
+| v9 | `clips.file_path` 인덱스 (보존 스윕의 행별 삭제가 recorder 를 막던 문제) |
+| v10 | `sound_events.trigger_source`/`trigger_track_id` (천적음이 무엇에 반응해 나갔는지) |
+| v11 | `sound_events.species` (음향 종 분류 집계) |
 
 ### runtime_state KV 패턴
 
@@ -286,6 +323,7 @@ WAL 을 고른 이유:
 - `audio.playback_cooldown_sec`
 - `recorder.clips_enabled`
 - `ptz_auto_mode`
+- v1.1: `laser.pwm`, `laser_auto_mode`, `mcu.status` (보드 상태), `af.status` (AF 진행)
 
 ### 데이터 무결성
 
@@ -331,6 +369,12 @@ kiosk unit 폭주 사고를 겪었기 때문에 신중) 위험이 있어 사람 
   `systemctl restart birddetect` 만 사용
 - **5+ class YOLO TRT 엔진은 FP32** — FP16 sigmoid 가 saturate 하는 회귀 (`perception.md`)
 - **onnxruntime + tflite-runtime 은 numpy pin 충돌** — bd-audio 이미지에 `numpy<2` 명시
+- v1.1: **컨테이너의 장치 허용 목록은 기동 시점에 고정된다** — 뒤에 꽂힌 USB 오디오·
+  시리얼 장치는 재시작 전까지 못 연다. udev 규칙이 해당 컨테이너를 재시작한다
+- v1.1: **지우는 주체는 하나** — 보존 정책을 새로 넣을 때 옛 타이머를 끄지 않으면
+  둘이 같은 파일을 지운다
+- v1.1: **Dockerfile 레이어 순서** — 의존성 설치 뒤에 소스를 복사하게 바꿔, 코드만
+  바뀐 빌드가 393 초에서 17 초가 됐다
 
 ---
 
@@ -341,4 +385,6 @@ kiosk unit 폭주 사고를 겪었기 때문에 신중) 위험이 있어 사람 
 - `infra/jetson/compose.jetson.yaml` — 컨테이너 정의 (주석에 각 옵션 근거)
 - `infra/jetson/systemd/birddetect.service` — 부팅 훅
 - `packages/messages/src/bd_messages/events.py` — 이벤트 스키마 (Pydantic v2)
-- `packages/storage/src/bd_storage/schema.py` — v1→v8 마이그레이션
+- `packages/storage/src/bd_storage/schema.py` — v1→v11 마이그레이션
+- v1.1 문서: [`changes-v1.1.md`](./changes-v1.1.md) · [`recorder.md`](./recorder.md) ·
+  [`autofocus.md`](./autofocus.md) · [`evaluation.md`](./evaluation.md)
