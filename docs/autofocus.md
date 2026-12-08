@@ -25,6 +25,10 @@
 
 전 구간은 약 2190 스텝인데 초점이 맞는 폭은 **100 스텝이 안 된다.**
 
+![포커스 위치에 따른 선명도](./img/af-focus-curve.png)
+
+*위 표를 그린 것. 600 과 800 사이 어딘가에 피크가 있고, 200 스텝 간격의 탐색은 그 사이를 건너뛸 수 있다.*
+
 첫 AF 는 200 스텝 간격으로 훑었다. 피크를 건너뛰고, 바닥 노이즈 중 가장 큰 값을
 골라 "완료" 했다. 간격을 정하기 전에 곡선을 한 번 재는 일을 건너뛴 대가다.
 
@@ -67,6 +71,45 @@ MIN 끝단으로 홈
 
 가변 유격을 흉내 내는 시뮬레이터(기어에 랜덤 유격을 넣은 모델)를 테스트에 넣어,
 보정 방식은 실패하고 한 방향 접근은 통과하는 것을 확인한 뒤 실기에 올렸다.
+
+도착 판정 루프의 뼈대다. 멈추는 이유가 넷이고, 전부 관측값으로 정한다.
+
+```python
+# apps/control/src/bd_control/pipeline.py — 최종 접근 (발췌, 재시도 분기 생략)
+AF_FINE_STEP = 25            # 파인 샘플 간격
+AF_FINAL_MARGIN = 75         # 도착 스윕 시작점 = 파인 최고 위치 - MARGIN
+AF_ARRIVE_RATIO = 0.85       # 파인 최고점의 이 비율 이상이면 도착
+AF_FINAL_NEAR_RATIO = 0.5    # 이 비율을 넘으면 근접 → 보폭 축소
+AF_FINAL_NEAR_STEP = 10      # 근접 구간 보폭
+AF_PASSED_RATIO = 0.5        # 본 최고점의 이 비율 아래면 '지나쳤다'
+AF_FINAL_PASSED_COUNT = 2
+AF_FINAL_MAX_STEPS = 20      # 저대비 장면에서 끝없이 도는 것을 막는 상한
+AF_MOVE_EPS = 5              # 실제 이동이 이 이하이면 끝단에 막힌 것
+
+home_mcu = self._af_home("final")                      # 다시 끝단으로
+pos = self._af_move(max(0, fine_best_pos - AF_FINAL_MARGIN))   # 목표 앞까지 + 방향으로
+best_s, below, outcome = -1.0, 0, "max_steps"
+for k in range(AF_FINAL_MAX_STEPS):
+    score = self._af_sample()
+    if score >= AF_ARRIVE_RATIO * fine_best:
+        outcome = "arrived"                            # 1) 도착
+        break
+    if score > best_s:
+        best_s, below = score, 0
+    elif score < best_s * AF_PASSED_RATIO:
+        below += 1
+        if below >= AF_FINAL_PASSED_COUNT:
+            outcome = "passed"                         # 2) 피크를 지나쳤다
+            break
+    near = score >= AF_FINAL_NEAR_RATIO * fine_best
+    moved = self._af_move(AF_FINAL_NEAR_STEP if near else AF_FINE_STEP)
+    if abs(moved) <= AF_MOVE_EPS:
+        outcome = "endstop"                            # 3) 끝단에 막혔다
+        break
+    pos += moved                                       # 4) 상한까지 돌면 "max_steps"
+```
+
+`_af_move` 가 돌려주는 값은 요청한 스텝 수가 아니라 보드가 보고한 위치의 차이다.
 
 ---
 

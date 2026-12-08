@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bird Detect · 구성·동작 카드</title>
+<style>
+  :root {
+    --paper: #f3f4ef; --card: #ffffff; --ink: #182f30; --sub: #5b6b6a; --line: #d9ddd3;
+    --teal: #006451; --panel: #173b3b; --panel2: #1f4a49; --mint: #a2e6cc; --amber: #ffc56b;
+    --red: #ef4444; --yellow: #facc15; --green: #22c55e; --laser: #5dff7a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink);
+    font: 15px/1.6 system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
+  header { padding: 28px 24px 14px; max-width: 1180px; margin: 0 auto; }
+  header h1 { margin: 0 0 4px; font-size: 26px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--sub); }
+  nav { max-width: 1180px; margin: 0 auto; padding: 0 24px 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+  nav a { color: var(--teal); text-decoration: none; padding: 5px 11px; border: 1px solid var(--line);
+    border-radius: 999px; background: var(--card); font-size: 13px; }
+  nav a:hover { border-color: var(--teal); }
+  main { max-width: 1180px; margin: 0 auto; padding: 10px 24px 48px; }
+  section { margin-top: 26px; }
+  h2 { font-size: 19px; margin: 0 0 4px; }
+  h2 + p.lead { margin: 0 0 12px; color: var(--sub); }
+  .sim { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 900px) { .sim { grid-template-columns: 1fr; } }
+  .console { background: var(--panel); color: #e9f3ef; border-radius: 14px; padding: 16px; }
+  .statebar { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .state { font-size: 22px; font-weight: 700; color: var(--mint); }
+  .state.warn { color: var(--amber); } .state.bad { color: #ff8f8f; }
+  .clock { font: 13px ui-monospace, Consolas, monospace; color: #b9d3cc; }
+  svg.scene { width: 100%; height: auto; display: block; border-radius: 10px; background: #0d2424; }
+  .reads { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  @media (max-width: 560px) { .reads { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .read { background: var(--panel2); border-radius: 9px; padding: 8px 10px; min-height: 58px; }
+  .read b { display: block; font-size: 11px; font-weight: 600; color: #a9c6bf; letter-spacing: .02em; }
+  .read span { font: 600 14px ui-monospace, Consolas, monospace; color: #fff; }
+  .read span.on { color: var(--laser); } .read span.hot { color: var(--amber); } .read span.err { color: #ff8f8f; }
+  .ctl { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  .ctl .lbl { font-size: 12px; color: #a9c6bf; margin-right: 2px; width: 100%; }
+  button { font: inherit; font-size: 13.5px; border-radius: 8px; border: 1px solid #3d6b68; background: #24514f;
+    color: #eef7f4; padding: 7px 12px; cursor: pointer; }
+  button:hover { border-color: var(--mint); }
+  button.sel { background: var(--mint); color: #0c2b2a; border-color: var(--mint); font-weight: 700; }
+  button.go { background: var(--teal); border-color: #1c8b74; }
+  button.fault { border-color: #a8742a; color: var(--amber); }
+  button.fault.sel { background: var(--amber); color: #3a2500; border-color: var(--amber); }
+  button:disabled { opacity: .45; cursor: default; }
+  .logcard { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 14px 10px;
+    display: flex; flex-direction: column; min-height: 420px; }
+  .loghead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .loghead h3 { margin: 0; font-size: 15px; }
+  .loghead .tools { display: flex; gap: 6px; }
+  .loghead button { background: #fff; color: var(--ink); border-color: var(--line); padding: 4px 10px; font-size: 12.5px; }
+  .loghead button.sel { background: var(--ink); color: #fff; border-color: var(--ink); }
+  ol.log { list-style: none; margin: 0; padding: 0; overflow: auto; max-height: 560px; flex: 1; }
+  ol.log li { display: grid; grid-template-columns: 56px 1fr; gap: 8px; padding: 6px 0; border-top: 1px solid #eef0ea; font-size: 13.5px; }
+  ol.log li:first-child { border-top: 0; }
+  ol.log time { font: 12px ui-monospace, Consolas, monospace; color: var(--sub); padding-top: 2px; }
+  ol.log .who { display: inline-block; font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 4px; margin-right: 5px; }
+  .who.host { background: #e3efe9; color: var(--teal); } .who.board { background: #fff0d6; color: #7a4b00; }
+  .who.you { background: #e8eaf0; color: #33415c; }
+  .hint { color: var(--sub); font-size: 13px; margin: 8px 2px 0; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 12px; border-top: 1px solid var(--line); vertical-align: top; font-size: 14px; }
+  thead th { border-top: 0; background: #e9ece3; font-size: 13px; }
+  td code, p code, li code { font: 13px ui-monospace, Consolas, monospace; background: #eceee6; padding: 1px 5px; border-radius: 4px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  footer { max-width: 1180px; margin: 0 auto; padding: 0 24px 40px; color: var(--sub); font-size: 13px; }
+  footer a { color: var(--teal); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bird Detect · 구성·동작 카드</h1>
+  <p>Jetson Orin Nano 조류 방제기의 탐지 → 확정 → 방제 → 안전 정지를 한 장에 모았다. 시뮬레이터는 실제 시스템의 타이밍 상수를 그대로 쓴 단순 모형이다.</p>
+</header>
+<nav>
+  <a href="#sim">동작 시뮬레이터</a><a href="#flow">신호 흐름</a><a href="#timing">타이밍 상수</a>
+  <a href="#wiring">연결</a><a href="#frame">보드 프레임</a><a href="#colors">박스 색</a>
+</nav>
+<main>
+
+<section id="sim">
+  <h2>동작 시뮬레이터</h2>
+  <p class="lead">새를 고르고 <b>새 등장</b>을 누른다. 세 프레임 뒤 레이저가 켜진다. 켜진 상태에서 <b>호스트 멈춤</b>을 누르면 제어보드가 혼자 끄는 것을 볼 수 있다.</p>
+  <div class="sim">
+    <div class="console">
+      <div class="statebar"><div class="state" id="state">대기</div><div class="clock" id="clock">t = 0.00 s</div></div>
+      <svg class="scene" viewBox="0 0 480 250" role="img" aria-label="카메라 화면 모형">
+        <rect x="0" y="0" width="480" height="96" fill="#bcd6dc"/>
+        <rect x="0" y="96" width="480" height="154" fill="#8a9a5b"/>
+        <path d="M0 96 L480 96 L480 112 L0 104 Z" fill="#6f7f52"/>
+        <g fill="#5d6b6b"><rect x="118" y="74" width="74" height="22"/><rect x="232" y="68" width="96" height="28"/><rect x="352" y="78" width="52" height="18"/></g>
+        <g stroke="#4c5a5a" stroke-width="2"><line x1="92" y1="50" x2="92" y2="118"/><line x1="412" y1="46" x2="412" y2="116"/></g>
+        <g stroke="#7a8a50" stroke-width="5" opacity=".7"><path d="M40 250 L210 110" fill="none"/><path d="M190 250 L270 110" fill="none"/><path d="M360 250 L330 110" fill="none"/></g>
+        <g id="bird" visibility="hidden">
+          <ellipse id="birdBody" cx="0" cy="0" rx="11" ry="7" fill="#15181a"/>
+          <ellipse id="birdBelly" cx="-1" cy="2" rx="6" ry="3.5" fill="#f1f1ee"/>
+          <path d="M9 -2 L24 -7 L11 3 Z" fill="#15181a"/><circle cx="-10" cy="-5" r="4.2" fill="#15181a"/>
+          <path d="M-14 -5 L-19 -4 L-14 -3 Z" fill="#3a3a32"/>
+          <line x1="-2" y1="7" x2="-3" y2="13" stroke="#15181a" stroke-width="1.6"/><line x1="3" y1="7" x2="3" y2="13" stroke="#15181a" stroke-width="1.6"/>
+        </g>
+        <g id="box" visibility="hidden">
+          <rect id="boxRect" x="0" y="0" width="60" height="38" fill="none" stroke="#ef4444" stroke-width="2.5"/>
+          <rect id="boxTagBg" x="0" y="-19" width="96" height="18" fill="#ef4444"/>
+          <text id="boxTag" x="5" y="-5.5" font-size="12.5" font-weight="700" fill="#fff" font-family="system-ui, 'Malgun Gothic', sans-serif">까치 #1</text>
+        </g>
+        <g id="laser" visibility="hidden">
+          <line id="beam" x1="240" y1="250" x2="240" y2="150" stroke="#5dff7a" stroke-width="1.6" opacity=".55"/>
+          <circle id="dotGlow" cx="240" cy="150" r="9" fill="#5dff7a" opacity=".35"/>
+          <circle id="dot" cx="240" cy="150" r="3.6" fill="#eaffea"/>
+        </g>
+        <g id="hang" visibility="hidden">
+          <rect x="0" y="0" width="480" height="250" fill="#0d2424" opacity=".62"/>
+          <text x="240" y="130" text-anchor="middle" font-size="17" font-weight="700" fill="#ffc56b" font-family="system-ui, 'Malgun Gothic', sans-serif">호스트 멈춤 — 프레임이 오지 않는다</text>
+        </g>
+      </svg>
+      <div class="reads">
+        <div class="read"><b>트랙</b><span id="rTrack">—</span></div>
+        <div class="read"><b>레이저 (보드 출력)</b><span id="rLaser">OFF</span></div>
+        <div class="read"><b>짐벌</b><span id="rPtz">정지</span></div>
+        <div class="read"><b>천적음</b><span id="rSound">대기</span></div>
+        <div class="read"><b>마이크 차단 창</b><span id="rGuard">—</span></div>
+        <div class="read"><b>보드가 본 마지막 명령</b><span id="rHb">0.0 s 전</span></div>
+      </div>
+      <div class="ctl">
+        <span class="lbl">새</span>
+        <button data-sp="magpie" class="sel">까치</button><button data-sp="crow">까마귀</button>
+        <button data-sp="pigeon">비둘기</button><button data-sp="sparrow">참새</button><button data-sp="safe">비유해조류</button>
+      </div>
+      <div class="ctl">
+        <span class="lbl">입력</span>
+        <button class="go" id="bAppear">새 등장</button><button id="bLeave">새 떠남</button><button id="bCall">울음 들림 (마이크)</button>
+      </div>
+      <div class="ctl">
+        <span class="lbl">고장 주입</span>
+        <button class="fault" id="bHang">호스트 멈춤</button><button id="bReset" disabled>비상 해제 (EMERGENCY_RESET)</button>
+      </div>
+    </div>
+    <div class="logcard">
+      <div class="loghead">
+        <h3>최근 동작</h3>
+        <div class="tools"><button id="s1" class="sel">1×</button><button id="s8">8×</button><button id="bClear">초기화</button></div>
+      </div>
+      <ol class="log" id="log"></ol>
+      <p class="hint">시각은 시뮬레이터 안의 시간이다. 20 초·30 초 워치독을 보려면 8× 로 돌린다.</p>
+    </div>
+  </div>
+</section>
+
+<section id="flow">
+  <h2>신호 흐름</h2>
+  <p class="lead">프로세스마다 컨테이너 하나. 프레임은 공유 메모리, 이벤트는 ZMQ, 추론 요청은 gRPC.</p>
+  <table>
+    <thead><tr><th>단계</th><th>프로세스</th><th>받는 것 → 내는 것</th><th>비고</th></tr></thead>
+    <tbody>
+      <tr><td>1 캡처</td><td><code>bd-capture</code></td><td>USB 카메라 → 프레임(공유 메모리), 박스 원본</td><td>1280×720, 5 fps. 추론 서버의 gRPC 클라이언트</td></tr>
+      <tr><td>2 추론</td><td><code>bd-inference</code></td><td>프레임 → 박스·클래스·신뢰도</td><td>YOLOv11n, TensorRT FP32, 입력 1280</td></tr>
+      <tr><td>3 추적·판정</td><td><code>bd-perception</code></td><td>박스 원본 → 탐지 이벤트, 표적 하나</td><td>IoU 매칭, 종 다수결, 3 프레임 뒤 확정</td></tr>
+      <tr><td>4 제어</td><td><code>bd-control</code></td><td>표적 → 보드 명령</td><td>시리얼 포트를 쥔 유일한 프로세스. AF 도 여기</td></tr>
+      <tr><td>5 구동</td><td>제어보드 펌웨어</td><td>명령 → 레이저 PWM, 스텝 펄스, RS-485</td><td>끝단 검사와 워치독은 보드가 스스로</td></tr>
+      <tr><td>A 음향</td><td><code>bd-audio</code></td><td>마이크 → 울음 분류 이벤트</td><td>YAMNet 임베딩 + 학습한 head, 1 초 단위</td></tr>
+      <tr><td>B 대시보드</td><td><code>bd-api</code></td><td>이벤트 → 화면, 천적음 재생</td><td>FastAPI, WebSocket, MJPEG</td></tr>
+      <tr><td>C 기록</td><td><code>bd-recorder</code></td><td>이벤트 → SQLite, mp4</td><td>이벤트 클립 + 연속 녹화, 7 일 / 80 GB 롤링</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="timing">
+  <h2>타이밍 상수</h2>
+  <p class="lead">시뮬레이터가 쓰는 값이고, 운영 설정과 같다.</p>
+  <table>
+    <thead><tr><th>이름</th><th>값</th><th>어디서</th><th>뜻</th></tr></thead>
+    <tbody>
+      <tr><td>프레임 간격</td><td>200 ms</td><td>호스트</td><td>캡처 5 fps</td></tr>
+      <tr><td>표적 확정</td><td>3 프레임</td><td>호스트</td><td>첫 탐지 뒤 두 프레임 = 약 400 ms. 시험에서 잰 반응 시간이 여기 모인다</td></tr>
+      <tr><td>트랙 유지</td><td>10 프레임</td><td>호스트</td><td>이만큼 안 보이면 트랙을 지운다</td></tr>
+      <tr><td>표적 timeout</td><td>1 초</td><td>호스트</td><td>표적이 1 초 없으면 SAFE_STATE (레이저 OFF, 짐벌 정지)</td></tr>
+      <tr><td>레이저 keepalive 송신</td><td>1 초마다</td><td>호스트</td><td>켜 두려면 on 명령을 계속 보낸다</td></tr>
+      <tr><td>레이저 keepalive 한계</td><td>2 초</td><td>보드</td><td>on 명령이 2 초 없으면 레이저만 끈다</td></tr>
+      <tr><td>짐벌 dead-man</td><td>20 초</td><td>보드</td><td>이동 명령 뒤 새 명령이 없으면 정지 프레임을 보낸다</td></tr>
+      <tr><td>전체 워치독</td><td>30 초</td><td>보드</td><td>유효한 명령이 없으면 비상. 해제는 EMERGENCY_RESET</td></tr>
+      <tr><td>천적음 쿨다운</td><td>30 초 (기본)</td><td>호스트</td><td>같은 종의 천적음을 다시 내기까지</td></tr>
+      <tr><td>자기 소리 차단</td><td>2.53 초</td><td>호스트</td><td>가장 긴 천적음 길이 + 0.15 초. 그동안의 마이크 분류는 버린다</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="wiring" class="two">
+  <div>
+    <h2>연결</h2>
+    <p class="lead">회로와 핀 번호는 보드 설계 쪽 자료라 싣지 않는다.</p>
+    <table>
+      <thead><tr><th>장치</th><th>연결</th><th>비고</th></tr></thead>
+      <tbody>
+        <tr><td>카메라</td><td>USB 3.0 → Jetson</td><td>줌·포커스 링은 스텝모터가 돌린다</td></tr>
+        <tr><td>마이크</td><td>USB → Jetson</td><td>16 kHz mono</td></tr>
+        <tr><td>스피커</td><td>USB 오디오 → 액티브 스피커</td><td>카드는 번호가 아니라 이름으로 연다</td></tr>
+        <tr><td>제어보드</td><td>USB 시리얼 → Jetson</td><td>ESP32-S3, 115200</td></tr>
+        <tr><td>줌·포커스 모터</td><td>제어보드</td><td>4 선 유니폴라 2 축, 끝단 스위치 4 개</td></tr>
+        <tr><td>레이저</td><td>제어보드 PWM</td><td>800 mW 녹색, 1 kHz, duty 0~255</td></tr>
+        <tr><td>짐벌</td><td>제어보드 RS-485</td><td>Pelco-D 9600, 보드가 프레임을 중계</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div id="frame">
+    <h2>보드 프레임 (hwlink)</h2>
+    <p class="lead">헤더 8 바이트 + payload. CRC-8/CCITT 를 헤더와 payload 에 따로.</p>
+    <table>
+      <thead><tr><th>명령</th><th>코드</th><th>내용</th></tr></thead>
+      <tbody>
+        <tr><td><code>PING</code></td><td>0x01</td><td>응답 PONG</td></tr>
+        <tr><td><code>STEP_MOVE</code></td><td>0x10</td><td>축, 스텝 수, 속도</td></tr>
+        <tr><td><code>STOP_ALL</code></td><td>0x11</td><td>모터 정지</td></tr>
+        <tr><td><code>GET_STATUS</code></td><td>0x20</td><td>14 바이트: 비상, 위치, 끝단, fault, 레이저 duty, 짐벌 이동</td></tr>
+        <tr><td><code>EMERGENCY_STOP / RESET</code></td><td>0x30 / 0x31</td><td>비상 걸기 / 풀기</td></tr>
+        <tr><td><code>SET_LASER</code></td><td>0x40</td><td>on/off, duty</td></tr>
+        <tr><td><code>PTZ_RAW</code></td><td>0x50</td><td>1~64 바이트를 RS-485 로 그대로</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="colors">
+  <h2>박스 색</h2>
+  <table>
+    <thead><tr><th>색</th><th>뜻</th><th>방제</th></tr></thead>
+    <tbody>
+      <tr><td><span class="sw" style="background:var(--red)"></span>빨강</td><td>유해조류, 종 확정</td><td>레이저 · 천적음</td></tr>
+      <tr><td><span class="sw" style="background:var(--yellow)"></span>노랑</td><td>유해조류인데 종이 "기타"</td><td>레이저 · 천적음</td></tr>
+      <tr><td><span class="sw" style="background:var(--green)"></span>초록</td><td>비유해조류</td><td>기록만 한다</td></tr>
+    </tbody>
+  </table>
+</section>
+
+</main>
+<footer>
+  이 카드는 설명용 모형이다. 실제 판정에는 위협 점수, 종별 활성 정책, blink 모드 같은 요소가 더 있다.
+  자세한 내용은 저장소의 <code>docs/blog-post.md</code>(제작 기록), <code>docs/results.md</code>(시험 결과), <code>README.md</code>.
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var SP = {
+    magpie:  { name: "까치",       harmful: true,  body: "#15181a", belly: "#f1f1ee" },
+    crow:    { name: "까마귀",     harmful: true,  body: "#111214", belly: "#111214" },
+    pigeon:  { name: "비둘기",     harmful: true,  body: "#7d8792", belly: "#aab3bb" },
+    sparrow: { name: "참새",       harmful: true,  body: "#8a5a36", belly: "#d9c7a8" },
+    safe:    { name: "비유해조류", harmful: false, body: "#c9cdd0", belly: "#f4f4f1" }
+  };
+  var K = { FRAME: 200, CONFIRM: 3, MAX_MISSING: 10, TARGET_TIMEOUT: 1000, KEEPALIVE_TX: 1000,
+            LASER_KEEPALIVE: 2000, PTZ_DEADMAN: 20000, WATCHDOG: 30000, COOLDOWN: 30000,
+            GUARD: 2530, SOUND_LEN: 2380, STATUS_POLL: 1000, DT: 50 };
+  var $ = function (id) { return document.getElementById(id); };
+  var S, speed = 1, sel = "magpie", trackSeq = 0;
+
+  function fresh() {
+    return { t: 0, host: true, bird: null, trackSp: null, life: 0, missing: 0, tid: 0, firstDetAt: 0, target: false,
+      wantLaser: false, lastKeepTx: -1e9, lastTargetAt: -1e9, lastPoll: 0,
+      laserOn: false, lastLaserRx: -1e9, ptzMoving: false, ptzStopAt: 0, lastCmdRx: 0, emergency: false,
+      soundUntil: -1, guardUntil: -1, cooldown: {}, skipped: 0, nextFrame: 0, bx: 300, rejectLogged: false };
+  }
+  function fmt(ms) { return (ms / 1000).toFixed(2); }
+  function log(who, msg) {
+    var li = document.createElement("li");
+    var label = who === "host" ? "호스트" : who === "board" ? "보드" : "입력";
+    li.innerHTML = "<time>" + fmt(S.t) + " s</time><div><span class='who " + who + "'>" + label + "</span>" + msg + "</div>";
+    var ol = $("log"); ol.insertBefore(li, ol.firstChild);
+    while (ol.children.length > 60) ol.removeChild(ol.lastChild);
+  }
+
+  // ── 보드: 명령 수신 ──────────────────────────────────────────
+  function boardRx(cmd) {
+    S.lastCmdRx = S.t;                       // 유효한 명령이면 전체 워치독을 민다
+    if (cmd === "LASER_ON") {
+      if (S.emergency) {
+        if (!S.rejectLogged) { log("board", "비상 중 — LASER_ON 거부 (ERROR: EMERGENCY)"); S.rejectLogged = true; }
+        return false;
+      }
+      S.laserOn = true; S.lastLaserRx = S.t; return true;
+    }
+    if (cmd === "LASER_OFF") { S.laserOn = false; return true; }
+    if (cmd === "PTZ_MOVE") { if (S.emergency) return false; S.ptzMoving = true; S.ptzStopAt = S.t + K.PTZ_DEADMAN; return true; }
+    if (cmd === "PTZ_STOP") { S.ptzMoving = false; return true; }
+    if (cmd === "RESET") { S.emergency = false; S.rejectLogged = false; return true; }
+    return true;                             // GET_STATUS 등
+  }
+  // ── 보드: 스스로 하는 판단 ───────────────────────────────────
+  function boardTick() {
+    if (S.laserOn && S.t - S.lastLaserRx > K.LASER_KEEPALIVE) {
+      S.laserOn = false; log("board", "on 명령이 2 초 동안 없음 → <b>레이저를 스스로 끔</b>");
+    }
+    if (S.ptzMoving && S.t >= S.ptzStopAt) {
+      S.ptzMoving = false; log("board", "이동 명령 뒤 20 초 동안 새 명령 없음 → <b>짐벌 정지 프레임 송신</b>");
+    }
+    if (!S.emergency && S.t - S.lastCmdRx > K.WATCHDOG) {
+      S.emergency = true; S.laserOn = false; S.ptzMoving = false;
+      log("board", "유효한 명령이 30 초 동안 없음 → <b>비상</b> (모터 정지 · 레이저 OFF · 짐벌 정지)");
+    }
+  }
+  // ── 호스트: 천적음 ───────────────────────────────────────────
+  function tryPlay(sp, why) {
+    var until = S.cooldown[sp] || -1;
+    if (S.t < until) { log("host", "천적음 쿨다운 중 (" + SP[sp].name + ", 남은 " + ((until - S.t) / 1000).toFixed(0) + " 초) — 재생하지 않음"); return; }
+    S.soundUntil = S.t + K.SOUND_LEN; S.guardUntil = S.t + K.GUARD; S.cooldown[sp] = S.t + K.COOLDOWN;
+    log("host", why + " → <b>" + SP[sp].name + " 천적음 재생</b>, 마이크 차단 창 2.53 초 시작");
+  }
+  // ── 호스트: 프레임 한 장 ─────────────────────────────────────
+  function hostFrame() {
+    if (S.t - S.lastPoll >= K.STATUS_POLL) { S.lastPoll = S.t; boardRx("GET_STATUS"); }
+    if (S.bird) {
+      var sp = SP[S.bird];
+      if (S.life === 0) { S.tid = ++trackSeq; S.firstDetAt = S.t; S.trackSp = S.bird; }
+      S.life += 1; S.missing = 0;
+      if (S.life === 1) log("host", "탐지: " + sp.name + " #" + S.tid + " (1/" + K.CONFIRM + " 프레임)");
+      if (sp.harmful && S.life >= K.CONFIRM && !S.target) {
+        var again = S.life > K.CONFIRM;      // 트랙이 살아 있는 동안 다시 보인 경우
+        S.target = true; S.wantLaser = true;
+        var ok = boardRx("LASER_ON"); S.lastKeepTx = S.t; boardRx("PTZ_MOVE");
+        log("host", (again ? "트랙 #" + S.tid + " 다시 잡힘" : "표적 확정 (첫 탐지 +" + (S.t - S.firstDetAt) + " ms)")
+          + " → LASER_ON · 짐벌 추적" + (ok ? " → <b>보드 ACK (약 2 ms)</b>" : ""));
+        tryPlay(S.bird, "영상 탐지");
+      } else if (!sp.harmful && S.life === K.CONFIRM) {
+        log("host", "비유해조류 #" + S.tid + " — 기록만 하고 <b>발동 없음</b>");
+      }
+      if (S.target) { S.lastTargetAt = S.t; boardRx("PTZ_MOVE"); }
+    } else if (S.life > 0) {
+      S.missing += 1;
+      if (S.missing > K.MAX_MISSING) { log("host", "트랙 #" + S.tid + " 종료 (" + K.MAX_MISSING + " 프레임 미검출)"); S.life = 0; S.missing = 0; S.target = false; }
+    }
+    if (S.wantLaser && S.t - S.lastTargetAt >= K.TARGET_TIMEOUT) {
+      S.wantLaser = false; S.target = false; boardRx("LASER_OFF"); boardRx("PTZ_STOP");
+      log("host", "표적이 1 초 동안 없음 → <b>SAFE_STATE</b> (레이저 OFF · 짐벌 정지)");
+    }
+    if (S.wantLaser && S.t - S.lastKeepTx >= K.KEEPALIVE_TX) {
+      var was = S.laserOn; S.lastKeepTx = S.t;
+      if (boardRx("LASER_ON") && !was) log("host", "keepalive 재전송 → <b>레이저 다시 켜짐</b>");
+    }
+  }
+  function step() {
+    S.t += K.DT;
+    if (S.host && S.t >= S.nextFrame) { S.nextFrame = S.t + K.FRAME; hostFrame(); }
+    boardTick();
+    if (S.bird) S.bx += (S.host ? 0.18 : 0);
+    if (S.bx > 400) S.bx = 120;
+  }
+
+  // ── 입력 ─────────────────────────────────────────────────────
+  function appear() {
+    if (S.bird === sel) return;
+    if (S.trackSp !== sel) { S.life = 0; S.missing = 0; S.target = false; }   // 다른 새 → 새 트랙
+    S.bird = sel; S.bx = 150 + Math.round(Math.random() * 160);
+    log("you", SP[sel].name + " 등장");
+  }
+  function leave() { if (!S.bird) return; log("you", SP[S.bird].name + " 떠남"); S.bird = null; }
+  function call() {
+    if (!S.host) { log("you", "울음이 들렸지만 호스트가 멈춰 있어 분류되지 않음"); return; }
+    if (!SP[sel].harmful) { log("host", "마이크: 비유해조류 울음으로 분류 — 반응 없음"); return; }
+    if (S.t < S.guardUntil) {
+      S.skipped += 1;
+      log("host", "마이크: " + SP[sel].name + " 울음 분류 — <b>자기 소리 차단 창 안이라 버림</b> (누적 " + S.skipped + " 건)");
+      return;
+    }
+    tryPlay(sel, "울음 분류: " + SP[sel].name);
+  }
+  function hang() {
+    S.host = !S.host;
+    if (S.host) { S.nextFrame = S.t; log("you", "호스트 복귀 — 프레임과 명령이 다시 흐른다"); }
+    else log("you", "<b>호스트 멈춤</b> — 프레임도, keepalive 도, 상태 조회도 끊긴다");
+  }
+  function reset() { if (!S.emergency) return; boardRx("RESET"); log("host", "EMERGENCY_RESET → 보드 비상 해제"); }
+
+  // ── 그리기 ───────────────────────────────────────────────────
+  function set(id, text, cls) { var e = $(id); e.textContent = text; e.className = cls || ""; }
+  function render() {
+    var st = "대기", cls = "state";
+    if (S.emergency) { st = "비상 — 보드가 모든 출력을 잠갔다"; cls += " bad"; }
+    else if (!S.host) { st = S.laserOn ? "호스트 멈춤 — 레이저 아직 켜짐" : "호스트 멈춤 — 보드가 지키는 중"; cls += " warn"; }
+    else if (S.laserOn) st = "방제 중";
+    else if (S.bird && S.life > 0 && S.life < K.CONFIRM) st = "확인 중 " + S.life + "/" + K.CONFIRM;
+    else if (S.bird && !SP[S.bird].harmful && S.life >= K.CONFIRM) st = "비유해조류 — 지켜보는 중";
+    else if (S.life > 0 && !S.bird) st = "놓침 — 트랙 유지 중";
+    $("state").textContent = st; $("state").className = cls;
+    $("clock").textContent = "t = " + fmt(S.t) + " s";
+    set("rTrack", S.life > 0 ? ("#" + S.tid + " · " + S.life + " 프레임" + (S.target ? " (확정)" : "")) : "—");
+    set("rLaser", S.laserOn ? ("ON · 남은 " + Math.max(0, (K.LASER_KEEPALIVE - (S.t - S.lastLaserRx)) / 1000).toFixed(1) + " s") : "OFF", S.laserOn ? "on" : "");
+    set("rPtz", S.ptzMoving ? ("추적 중 · 남은 " + Math.max(0, (S.ptzStopAt - S.t) / 1000).toFixed(0) + " s") : "정지", S.ptzMoving ? "hot" : "");
+    var cd = [];
+    for (var k in S.cooldown) if (S.cooldown[k] > S.t) cd.push(SP[k].name + " " + Math.ceil((S.cooldown[k] - S.t) / 1000) + "s");
+    set("rSound", S.t < S.soundUntil ? "재생 중" : (cd.length ? "쿨다운 " + cd.join(", ") : "대기"), S.t < S.soundUntil ? "hot" : "");
+    set("rGuard", S.t < S.guardUntil ? ("남은 " + ((S.guardUntil - S.t) / 1000).toFixed(1) + " s") : "—", S.t < S.guardUntil ? "hot" : "");
+    var age = (S.t - S.lastCmdRx) / 1000;
+    set("rHb", age.toFixed(1) + " s 전" + (S.emergency ? " · 비상" : ""), S.emergency ? "err" : (age > 2 ? "hot" : ""));
+
+    var bird = $("bird"), box = $("box"), laser = $("laser");
+    var by = 168;
+    if (S.bird) {
+      var sp = SP[S.bird];
+      bird.setAttribute("visibility", "visible"); bird.setAttribute("transform", "translate(" + S.bx.toFixed(1) + "," + by + ")");
+      $("birdBody").setAttribute("fill", sp.body); $("birdBelly").setAttribute("fill", sp.belly);
+    } else bird.setAttribute("visibility", "hidden");
+    if (S.bird && S.life > 0 && S.host) {
+      var c = SP[S.bird].harmful ? "#ef4444" : "#22c55e";
+      box.setAttribute("visibility", "visible"); box.setAttribute("transform", "translate(" + (S.bx - 30).toFixed(1) + "," + (by - 20) + ")");
+      $("boxRect").setAttribute("stroke", c); $("boxTagBg").setAttribute("fill", c);
+      $("boxTag").textContent = SP[S.bird].name + " #" + S.tid;
+      $("boxTagBg").setAttribute("width", String(34 + SP[S.bird].name.length * 13));
+    } else box.setAttribute("visibility", "hidden");
+    if (S.laserOn) {
+      laser.setAttribute("visibility", "visible");
+      var lx = S.bird ? S.bx : 240;
+      ["dot", "dotGlow"].forEach(function (id) { $(id).setAttribute("cx", lx.toFixed(1)); $(id).setAttribute("cy", String(by + 2)); });
+      $("beam").setAttribute("x2", lx.toFixed(1)); $("beam").setAttribute("y2", String(by + 2));
+    } else laser.setAttribute("visibility", "hidden");
+    $("hang").setAttribute("visibility", S.host ? "hidden" : "visible");
+    $("bHang").className = "fault" + (S.host ? "" : " sel"); $("bHang").textContent = S.host ? "호스트 멈춤" : "호스트 복귀";
+    $("bReset").disabled = !S.emergency || !S.host;
+  }
+
+  // ── 묶기 ─────────────────────────────────────────────────────
+  function init() { S = fresh(); trackSeq = 0; $("log").innerHTML = ""; log("you", "초기화 — 새를 고르고 '새 등장' 을 누른다"); render(); }
+  Array.prototype.forEach.call(document.querySelectorAll("button[data-sp]"), function (b) {
+    b.addEventListener("click", function () {
+      sel = b.getAttribute("data-sp");
+      Array.prototype.forEach.call(document.querySelectorAll("button[data-sp]"), function (x) { x.className = x === b ? "sel" : ""; });
+    });
+  });
+  $("bAppear").addEventListener("click", function () { appear(); render(); });
+  $("bLeave").addEventListener("click", function () { leave(); render(); });
+  $("bCall").addEventListener("click", function () { call(); render(); });
+  $("bHang").addEventListener("click", function () { hang(); render(); });
+  $("bReset").addEventListener("click", function () { reset(); render(); });
+  $("bClear").addEventListener("click", init);
+  function setSpeed(n) { speed = n; $("s1").className = n === 1 ? "sel" : ""; $("s8").className = n === 8 ? "sel" : ""; }
+  $("s1").addEventListener("click", function () { setSpeed(1); });
+  $("s8").addEventListener("click", function () { setSpeed(8); });
+
+  init();
+  if (location.hash === "#demo") {           // 캡처용: 정해진 장면을 미리 돌려 둔다
+    var run = function (ms) { for (var i = 0; i < ms / K.DT; i++) step(); };
+    S.bird = "magpie"; S.bx = 232; log("you", "까치 등장");
+    run(1500); call(); run(900);
+    render();
+  } else {
+    setInterval(function () { for (var i = 0; i < speed; i++) step(); render(); }, K.DT);
+  }
+})();
+</script>
+</body>
+</html>

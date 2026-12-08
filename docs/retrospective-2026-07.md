@@ -31,6 +31,9 @@ IP 는 모두 마스킹했다.
 > 동안 제어 MCU 가 바뀌고, 추론 입력이 1280 이 되고, 연속 녹화와 평가 체계가 생겼다.
 > 그 이야기는 [13 장](#13-석-달-뒤--v11-후기-2026-11)에 따로 적었다. 본문에서 지금과
 > 달라진 곳에는 `v1.1:` 표시만 달았다.
+>
+> **2026-12 추가.** 이 글은 길다. 짧은 제작 기록은 [`blog-post.md`](./blog-post.md),
+> 시험 결과는 [`results.md`](./results.md) 에 있다.
 
 ### 목차
 
@@ -200,7 +203,7 @@ ONNX 0.926, FP32 TRT 0.94 는 정상. FP16 만 부서졌다.
 
 ### 3.4 tracker 안정화 — 다수결로 UI 안 흔들리게
 
-`perception` 은 ByteTrack 기반 track_id 를 유지한다. 초기엔 track_id 유지되면서도
+`perception` 은 IoU 그리디 매칭 트래커로 track_id 를 유지한다. 초기엔 track_id 유지되면서도
 프레임마다 species 가 바뀌면 UI 라벨이 깜빡였다 (한 track 이 crow → magpie → crow
 사이를 왔다갔다). 원인은 low-confidence 프레임에서 top-1 이 요동치는 것.
 
@@ -730,7 +733,7 @@ FP16 회귀는 preview.jpg 를 한 번만 봤어도 30 분 안에 잡혔다. 추
 | 녹화 | 이벤트 클립 | + 연속 녹화, 7 일/80 GB 보존 |
 | 평가 | 수동 확인 | 평가 도구 + 대시보드 통합 시험 |
 
-상세는 [`docs/changes-v1.1.md`](./docs/changes-v1.1.md). 여기에는 배운 것만 적는다.
+상세는 [`docs/changes-v1.1.md`](./changes-v1.1.md). 여기에는 배운 것만 적는다.
 
 ### 13.1 MCU 를 바꿨는데 호스트는 거의 그대로였다
 
@@ -746,7 +749,7 @@ PTZ 가 보드를 거치게 되면서 12.2 의 원칙을 한 칸 더 내릴 수 
 명령을 계속 수행한다. 이동 명령만 남기고 호스트가 죽으면 끝까지 돈다. 이제 보드가
 이동 프레임 뒤 20 초 동안 새 프레임이 없으면 스스로 정지 프레임을 보낸다.
 
-→ [`firmware/esp32s3-ctrl.md`](./firmware/esp32s3-ctrl.md)
+→ [`firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md)
 
 ### 13.2 "돈다" 는 말을 믿지 않기
 
@@ -778,7 +781,7 @@ contrast AF 는 "완료" 를 보고하는데 화면이 흐렸다. 포커스 축 
 
 곡선을 한 번 재는 일이 며칠의 튜닝을 대신했다.
 
-→ [`docs/autofocus.md`](./docs/autofocus.md)
+→ [`docs/autofocus.md`](./autofocus.md)
 
 ### 13.4 놓친 것을 보려면 계속 찍어야 한다
 
@@ -790,7 +793,7 @@ contrast AF 는 "완료" 를 보고하는데 화면이 흐렸다. 포커스 축 
 67 ms 가 됐지만 5 fps 운영에서는 여유다. 3.3 의 FP32 결정 때와 같은 거래다. 지연을
 내주고 맞는 답을 샀다.
 
-→ [`docs/recorder.md`](./docs/recorder.md), [`docs/perception.md`](./docs/perception.md)
+→ [`docs/recorder.md`](./recorder.md), [`docs/perception.md`](./perception.md)
 
 ### 13.5 지우는 주체는 하나
 
@@ -828,9 +831,9 @@ gate 옆에 "같은 녹화본에 돌려 본다" 는 단계가 하나 더 필요�
   오염시킨다.
 - 제외한 것은 숨기지 않고 센다 (천적음 재생 중의 마이크 분류).
 
-이 저장소에는 방법만 싣고 측정값은 싣지 않는다.
+측정값은 2026-12 에 공개했다. [`results.md`](./results.md) 에 표와 읽는 법이 있다.
 
-→ [`docs/evaluation.md`](./docs/evaluation.md)
+→ [`docs/evaluation.md`](./evaluation.md)
 
 ### 13.8 그대로 남은 것
 
@@ -852,7 +855,7 @@ gate 옆에 "같은 녹화본에 돌려 본다" 는 단계가 하나 더 필요�
 | capture (v4l2 → SHM) | ~5 ms | 카메라 driver + memcpy |
 | gRPC → inference | ~2 ms | UDS + zero-copy |
 | YOLOv11n TRT (7-class FP32) | 30~60 ms | 640×640 input, Orin Nano SM |
-| perception (tracker + policy) | ~1 ms | Python, ByteTrack |
+| perception (tracker + policy) | ~1 ms | Python, IoU 그리디 매칭 |
 | ZMQ SUB → control | ~3 ms | msgpack |
 | policy → PTZ send | ~2 ms | Pelco-D 7-byte frame |
 | PTZ 물리 응답 | 80~200 ms | 카메라 기계 지연 |
@@ -873,7 +876,7 @@ gate 옆에 "같은 녹화본에 돌려 본다" 는 단계가 하나 더 필요�
 13 장을 더한 갱신판의 태그는 `v1.1-blog` 입니다. 1~12 장이 가리키는 시점은
 `v1.0-blog` 그대로입니다.
 
-- 프로젝트 정체성·구조: [README](./README.md)
+- 프로젝트 정체성·구조: [README](../README.md)
 - 라이선스: MIT
 
 ## 부록 C. 환경변수 스키마 (익명화)

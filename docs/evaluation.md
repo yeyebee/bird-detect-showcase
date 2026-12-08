@@ -1,8 +1,8 @@
 # Evaluation — 무엇을 어떻게 세는가
 
 v1.0 의 "남은 과제" 에 정량 지표가 있었다. 2026-10~11 에 평가 도구와, 대시보드에서
-버튼으로 진행하는 통합 시험을 만들었다. 이 문서는 **방법**만 적는다. 측정값은 싣지
-않는다.
+버튼으로 진행하는 통합 시험을 만들었다. 이 문서는 **방법**을 적는다. 그 방법으로
+잰 2026-11-26 의 숫자는 [`results.md`](./results.md) 에 있다.
 
 세 가지를 잰다.
 
@@ -108,6 +108,50 @@ det→exec = 트랙의 첫 탐지 프레임 → 장치 ACK
 - 설정 변경과 복구는 서버가 한다. 진행자가 손으로 토글을 만지는 단계가 있으면
   회차마다 조건이 달라진다.
 
+출력 0 확인은 "설정값을 0 으로 썼다" 가 아니라 "보드가 0 이라고 보고했다" 를 본다.
+수동 on 을 한 번 걸어 명령이 보드까지 가는지와, 그때 보고되는 duty 가 0 인지를 같이
+확인한다.
+
+```python
+# apps/api/src/bd_api/kolas.py — 차시 시작 전 검증 (발췌)
+kv_set(conn, "laser.pwm", "0")
+conn.commit()
+self._sleep(1.0)            # bd-control 은 0.1 초마다 KV 를 읽는다 — 출력 0 이 먼저 반영되게
+
+last_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM control_commands").fetchone()[0]
+t_on = time.time_ns()
+kv_set(conn, "laser_manual_state", "on")        # 가짜 트리거: 수동 on
+conn.commit()
+acked = duty_ok = False
+problem = ""
+try:
+    for _ in range(20):
+        self._sleep(0.25)
+        duty, at = mcu_laser(conn)              # 보드가 STATUS 로 보고한 duty 와 그 시각
+        if at > t_on + self._mcu_fresh_ns:
+            if duty != 0:
+                problem = f"장치 레이저 duty 가 0 이 아님 ({duty})"
+                break
+            duty_ok = True
+        if not acked:
+            row = conn.execute(
+                "SELECT error FROM control_commands WHERE id > ? AND command_type='LASER_ON' "
+                "ORDER BY id LIMIT 1", (last_id,),
+            ).fetchone()
+            if row is not None:
+                if row[0]:
+                    problem = f"레이저 명령 오류: {row[0]}"
+                    break
+                acked = True
+        if acked and duty_ok:
+            break
+finally:
+    kv_set(conn, "laser_manual_state", "off")
+    conn.commit()
+if problem or not (acked and duty_ok):
+    raise TrialError(409, problem or "…")       # 자동 모드로 넘어가지 않는다
+```
+
 ### 2.3 발동을 독립시킨다
 
 시험 중에는 **영상 탐지는 레이저만, 울음 분류는 천적음만** 일으킨다.
@@ -140,6 +184,33 @@ det→exec = 트랙의 첫 탐지 프레임 → 장치 ACK
 
 비유해 클립에서는 "기준 이내" 가 해당 없음이고, 레이저나 천적음이 나갔으면 오발동으로
 적는다.
+
+횟수는 기록을 읽을 때마다 같은 함수가 계산한다. 저장해 둔 숫자가 아니라서, 규칙을
+고치면 예전 기록에도 같은 규칙이 적용된다.
+
+```python
+# apps/api/src/bd_api/kolas.py — 차시 한 건의 횟수 (발췌)
+harmful_clip = clip.get("domain") != "safe_bird"
+harm, safe = int(v.get("harmful_frames") or 0), int(v.get("safe_frames") or 0)
+if harmful_clip:
+    want_v = clip.get("vision_species")
+    tp = int((v.get("species") or {}).get(want_v, 0)) if want_v else harm
+    fp = harm - tp + safe
+else:
+    tp, fp = safe, harm
+want_a = clip.get("audio_species") if harmful_clip else None
+n = int(a.get("calls") or 0)
+ok = int((a.get("species") or {}).get(want_a, 0)) if want_a else 0
+return {
+    "vision": {"tp": tp, "fp": fp, "precision": _ratio(tp, tp + fp)},
+    "audio": {"n": n, "ok": ok, "ng": n - ok, "accuracy": _ratio(ok, n),
+              "call_plays": clip.get("call_plays")},
+}
+```
+
+![통합 시험 — 비전 탐지 표](./img/trial-vision.png)
+
+*이 규칙으로 채워진 2026-11-26 의 표. 읽는 법은 [`results.md`](./results.md).*
 
 ### 2.5 지킨 원칙
 
@@ -179,6 +250,7 @@ det→exec = 트랙의 첫 탐지 프레임 → 장치 ACK
 
 ## 관련 문서
 
+- [`results.md`](./results.md) — 이 방법으로 잰 2026-11-26 의 결과
 - [`recorder.md`](./recorder.md) — 평가의 원료인 연속 녹화
 - [`perception.md`](./perception.md) — 입력 해상도 A/B 와 모델 이력
 - [`audio.md`](./audio.md) — 음향 분류와 천적음 재생

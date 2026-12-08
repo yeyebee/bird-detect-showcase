@@ -31,6 +31,11 @@ Thumbs.db
 *.tar.gz
 *.pdf
 data/
+
+# 예외: 문서에 쓰는 그림만 (익명화 확인을 거친 캡처·차트)
+!docs/img/*.png
+!docs/img/*.jpg
+!docs/card-sim.png
 artifacts/
 models/
 

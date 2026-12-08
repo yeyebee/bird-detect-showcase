@@ -1,7 +1,7 @@
 # v1.0 이후 변경 (2026-09 ~ 2026-11)
 
 `v1.0-blog` 스냅샷(2026-07) 뒤 석 달 동안 바뀐 것을 한 장에 모았다. v1.0 문서는
-당시 기록으로 남겨 두고, 바뀐 부분에만 표시를 달았다. 새로 쓴 문서는 넷이다.
+당시 기록으로 남겨 두고, 바뀐 부분에만 표시를 달았다. 그때 새로 쓴 문서는 넷이다.
 
 | 문서 | 내용 |
 |---|---|
@@ -9,6 +9,10 @@
 | [`autofocus.md`](./autofocus.md) | 좁은 초점 피크와 기계 유격 위에서 다시 짠 AF |
 | [`recorder.md`](./recorder.md) | 연속 녹화 · 7 일/80 GB 보존 · PC 이관 |
 | [`evaluation.md`](./evaluation.md) | 평가 도구와 대시보드 통합 시험 (방법) |
+
+2026-12 에 더한 문서: 시험 결과 [`results.md`](./results.md), 화면 둘러보기
+[`dashboard.md`](./dashboard.md), 짧은 제작 기록 [`blog-post.md`](./blog-post.md),
+눌러 보는 동작 모형 [`card.html`](./card.html).
 
 ---
 

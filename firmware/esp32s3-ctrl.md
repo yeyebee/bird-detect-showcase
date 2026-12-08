@@ -26,6 +26,72 @@ RS-485 가 한 장의 보드로 들어갔다. Mega 시절 기록은 [`README.md`
 호스트 코드가 거의 안 바뀐 이유는 프레임 규약을 유지했기 때문이다. `bd-control` 은
 보드 종류를 모르고, 추가된 것은 PTZ 프레임을 hwlink 로 싸서 보내는 writer 하나다.
 
+### 프레임 규약 (hwlink)
+
+헤더 8 바이트에 payload 가 붙는다. 헤더와 payload 에 CRC 를 따로 둔다.
+
+| offset | 필드 | 크기 | 비고 |
+|---|---|---|---|
+| 0 | sync | 1 | `0xA5` 고정 |
+| 1 | cmd | 1 | 명령 또는 응답 코드 |
+| 2~3 | seq | 2 | u16 little-endian. 응답이 같은 seq 를 돌려준다 |
+| 4 | len | 1 | payload 길이 (0~255) |
+| 5 | flags | 1 | 예약 |
+| 6 | crc8_hdr | 1 | 0~5 바이트의 CRC-8/CCITT |
+| 7 | crc8_pay | 1 | payload 의 CRC-8/CCITT (비면 0) |
+| 8~ | payload | len | |
+
+```python
+# packages/hwlink/src/bd_hwlink/protocol.py (발췌)
+class Cmd(IntEnum):
+    """Jetson → MCU 명령 코드."""
+
+    PING = 0x01
+    STEP_MOVE = 0x10
+    STOP_ALL = 0x11
+    GET_STATUS = 0x20
+    EMERGENCY_STOP = 0x30
+    EMERGENCY_RESET = 0x31
+    SET_LASER = 0x40        # payload=[on/off, duty(선택)]
+    SET_OUTPUT2 = 0x41      # 보조 출력 on/off — ESP32-S3 보드만
+    PTZ_RAW = 0x50          # payload 1..64 바이트를 보드가 RS-485 로 그대로 송신
+
+
+class Resp(IntEnum):
+    """MCU → Jetson 응답 코드."""
+
+    ACK = 0x81
+    STATUS = 0x82
+    ENDSTOP_HIT = 0x83
+    POSITION = 0x84
+    ERROR = 0xE0
+    PONG = 0x8F
+
+
+def crc8(data: bytes | bytearray) -> int:
+    """CRC-8/CCITT. 펌웨어 측 동일 구현 필수."""
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def encode(frame: Frame) -> bytes:
+    """Frame → wire bytes."""
+    plen = len(frame.payload)
+    header = bytearray(
+        [SYNC_BYTE, frame.cmd & 0xFF, frame.seq & 0xFF, (frame.seq >> 8) & 0xFF, plen, frame.flags & 0xFF]
+    )
+    header.append(crc8(header))
+    header.append(crc8(frame.payload))
+    return bytes(header) + bytes(frame.payload)
+```
+
+같은 enum 이 펌웨어 쪽 헤더에도 있다. 한쪽에만 명령을 더하면 다른 쪽은
+`ERROR(UNKNOWN_CMD)` 를 돌려준다. Mega 펌웨어에 `SET_OUTPUT2` 를 보내면 그렇게 된다.
+
 ---
 
 ## 책임
@@ -95,6 +161,64 @@ RS-485 가 한 장의 보드로 들어갔다. Mega 시절 기록은 [`README.md`
 |---|---|---|
 | 레이저 | `SET_LASER on` 2 초 미수신 | 레이저만 OFF |
 | 전체 | 유효 명령 30 초 미수신 | 비상 (모터 정지 · 레이저 OFF · PTZ 정지) |
+
+메인 루프가 전부다. 수신 처리, 축 틱, 워치독, PTZ dead-man 이 한 바퀴에 돈다.
+
+```cpp
+// firmware/esp32s3-ctrl/src/main.cpp (발췌)
+constexpr uint32_t PTZ_MOVE_MAX_MS            = 20000;
+constexpr uint32_t WATCHDOG_TIMEOUT_MS        = 30000;
+constexpr uint32_t LASER_KEEPALIVE_TIMEOUT_MS = 2000;
+
+static void all_stop_safe() {
+  g_zoom.stop();
+  g_focus.stop();
+  laser_off();
+  ptz_stop_all();
+}
+
+static void check_watchdog(uint32_t now_ms) {
+  if (!g_emergency && (now_ms - g_last_heartbeat_ms) > WATCHDOG_TIMEOUT_MS) {
+    g_emergency = true;
+    all_stop_safe();
+  }
+  if (g_laser_on && (now_ms - g_last_laser_on_ms) > LASER_KEEPALIVE_TIMEOUT_MS) laser_off();
+}
+
+// 호스트 프레임을 그대로 송신. Pelco-D (7B, checksum 일치) 면 이동/정지 판정해 dead-man 무장.
+static void ptz_relay(const uint8_t *data, uint8_t len) {
+  Serial1.write(data, len);
+  if (len == 7 && data[0] == 0xFF) {
+    const uint8_t cs = (uint8_t)(data[1] + data[2] + data[3] + data[4] + data[5]);
+    if (cs == data[6]) {
+      // cmd2 비트: 0x02 R 0x04 L 0x08 U 0x10 D 0x20 tele 0x40 wide — 하나라도 있으면 이동
+      const bool moving = (data[3] & 0x7E) != 0 || data[2] != 0;
+      g_ptz_addr = data[1];
+      g_ptz_moving = moving;
+      if (moving) g_ptz_stop_at_ms = millis() + PTZ_MOVE_MAX_MS;
+    }
+  }
+}
+
+static void ptz_check_deadman(uint32_t now_ms) {
+  if (g_ptz_moving && (int32_t)(now_ms - g_ptz_stop_at_ms) >= 0) ptz_stop_all();
+}
+
+void loop() {
+  handle_incoming();
+  const uint32_t now_us = micros();
+  const uint32_t now_ms = millis();
+  if (!g_emergency) {
+    tick_axis(g_zoom, bd_proto::AXIS_ZOOM, now_us);
+    tick_axis(g_focus, bd_proto::AXIS_FOCUS, now_us);
+  }
+  check_watchdog(now_ms);
+  ptz_check_deadman(now_ms);
+}
+```
+
+`ptz_relay` 가 Pelco-D 를 해석하는 것은 "이동인가 정지인가" 한 비트뿐이다. 나머지는
+바이트 그대로 지나간다. Pelco-D 를 쓰는 한 짐벌이 바뀌어도 펌웨어는 그대로다.
 
 ---
 
