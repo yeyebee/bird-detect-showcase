@@ -34,6 +34,14 @@ Jetson Orin Nano 한 대가 카메라와 마이크로 유해조류(까치·까�
 
 ## 동작
 
+![현장 녹화본을 입력 1280 엔진으로 다시 추론한 장면](docs/img/detect-magpie.gif)
+
+*현장 연속 녹화본(1280×720, 5 fps)을 입력 1280 엔진으로 다시 추론해 박스를 얹었다.
+실시간 화면이 아니다. 굵은 박스는 신뢰도 0.5 이상, 가는 박스는 그 아래다. 6 초 31 프레임
+가운데 10 프레임을 0.5 이상으로 잡았다. 까치가 28×30 px 안팎이라 매 프레임 잡지는 못한다.
+당시 운영 엔진(입력 640)은 이 까치를 한 번도 잡지 못했고, 방제는 나가지 않았다. 까치는
+스스로 날아갔다. 화질이 나은 것은 [mp4](docs/img/detect-magpie.mp4).*
+
 | 단계 | 하는 일 | 숫자 |
 |---|---|---|
 | 캡처 | USB 카메라 프레임을 공유 메모리에 올린다 | 1280×720, 5 fps |
@@ -120,6 +128,9 @@ flowchart LR
 | [docs/dashboard.md](docs/dashboard.md) | 대시보드 화면, 동기화 스트림, API 묶음 |
 | [docs/card.html](docs/card.html) | 구성·동작 카드 — 동작 시뮬레이터, 신호 흐름, 타이밍 상수 |
 | [docs/architecture.md](docs/architecture.md) | 8 프로세스 파이프라인, ZMQ 토폴로지, 스키마 |
+| [docs/messages.md](docs/messages.md) | 프로세스 사이 메시지 — 토픽과 포트, 필드 표, 시계 둘, gRPC, 공유 메모리 |
+| [docs/testing.md](docs/testing.md) | 장치 없이 확인하는 범위, 현장 회귀를 막는 테스트, 테스트가 못 보는 것 |
+| [docs/operations.md](docs/operations.md) | 배포, 모델·펌웨어 교체, 장치 재연결, 생존 감시, 백업 |
 | [docs/perception.md](docs/perception.md) | 모델 이력 r1 → r6, FP32 고정, 입력 1280, 트래커와 표적 선정 |
 | [docs/audio.md](docs/audio.md) | YAMNet head, 천적음 재생 gate, 회귀 8 건 |
 | [docs/control.md](docs/control.md) | 짐벌·레이저 제어, blink 모드, keepalive |
@@ -167,6 +178,7 @@ data/ontology/        종 ontology (비전·음향 공통)
 - 레이저 최대 출력 뒤 몇 분 안에 엣지 보드가 리셋된 일이 몇 번 있었다. 낮은 출력의
   반복 시험에서는 재현되지 않았고 원인을 확정하지 못했다.
 - 자동 초점은 한 번에 38~39 초가 걸리고, 줌을 바꾸면 다시 돌려야 한다.
+- 테스트는 사람이 돌릴 때만 돈다. CI 가 없다 ([docs/testing.md](docs/testing.md) 6 절).
 - 레이저는 눈에 위험한 출력이다. 이 문서는 설치·운용 안전 기준을 대신하지 않는다.
 
 ## 이 저장소에 없는 것
@@ -180,6 +192,7 @@ data/ontology/        종 ontology (비전·음향 공통)
 
 | 태그 | 시점 | 내용 |
 |---|---|---|
+| `v1.3-blog` | 2026-12 | 메시지·테스트·운영 문서 추가, 옛 문서 문체 통일과 사실 정정, 탐지 클립 |
 | `v1.2-blog` | 2026-12 | 시험 결과·대시보드·제작 기록·동작 카드 추가, 그림과 코드 발췌 |
 | `v1.1-blog` | 2026-11 | 제어보드 교체, 입력 1280, r6, 연속 녹화, AF, 평가 방법 |
 | `v1.0-blog` | 2026-07 | 첫 회고 시점의 스냅샷 |
@@ -189,6 +202,6 @@ data/ontology/        종 ontology (비전·음향 공통)
 MIT License. `LICENSE` 파일 참조.
 
 ```
-Bird Detect — 엣지 AI 조류 방제 시스템 (showcase snapshot, v1.2-blog, 2026-12).
+Bird Detect — 엣지 AI 조류 방제 시스템 (showcase snapshot, v1.3-blog, 2026-12).
 개인 상생 프로젝트. 협력 라벨링 팀·협력 하드웨어 팀 지원.
 ```
