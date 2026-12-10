@@ -1,77 +1,105 @@
-# 네트워크 fallback + Wi-Fi 관리
+# Network — 3 단 fallback 과 원격 접속
 
-시연장의 네트워크는 예측할 수 없다. 유선 랜이 없어도, 되던 LAN 이 시연 도중 빠져도,
-인터넷이 없어도 로컬 UI 는 살아 있어야 한다. Jetson Orin Nano 의 Wi-Fi 칩은 STA/AP 동시
-모드를 지원하지 않아서 fallback 은 물리적으로 상호 배타적이다. 이 제약 위에서 다음의
-3-tier fallback 과 LIVE 감지 훅을 갖췄다.
+현장 장비가 어떤 네트워크에 놓이든 운영자 화면에 닿는 경로를 하나 이상 유지하는 계층이다.
+이더넷, 저장된 Wi-Fi, 자체 AP 의 순서로 경로를 고르고, 운영 중 유선이 빠지면 재부팅 없이
+다시 고른다. 원격지에서는 터널을 거쳐 같은 화면과 SSH 에 닿는다.
 
-원 저장소 (private) 대응은 다음과 같다. 이 showcase 저장소에는 실제 스크립트가 없다.
-
-- `infra/jetson/network_fallback.sh` — 부팅 시 우선순위 결정
-- `infra/jetson/nm-dispatcher-fallback.sh` — LIVE LAN down 훅
-- `infra/jetson/ap_mode_setup.sh` — AP 모드 활성 (NetworkManager `mode ap`)
-- `infra/jetson/systemd/bd-network-fallback.service` — 부팅 시 1회 실행
-- `docs/network_setup.md` — 배치·트러블슈팅 (private 저장소 안의 상세 절차)
+- 원 저장소 대응: `infra/jetson/network_fallback.sh`, `nm-dispatcher-fallback.sh`,
+  `ap_mode_setup.sh`, `systemd/bd-network-fallback.service`, `apps/api/src/bd_api/routes/wifi.py`.
 
 ---
 
-## 요구사항
+## 1. 개요
 
-- **부팅 시**: LAN 이 있으면 LAN 을 쓰고, 없으면 저장된 Wi-Fi client 로 붙는다. 그것도
-  없으면 AP 모드로 스스로 올라와, 운영자의 폰이나 노트북에서 UI 에 접근할 수 있어야 한다.
-- **원격지 배포**: 개발자가 사무실에서 원격 SSH 로 접속한다. LAN 이 안정적일 때는 LAN
-  SSH 를 쓰고, 그렇지 않거나 원격지에서는 Cloudflare tunnel 을 통해 접속한다.
-- **LIVE 유선 뽑기 대응**: 시연 도중 LAN 케이블을 빼면 재부팅 없이 자동으로 무선으로
-  전환한다.
+| 항목 | 값 |
+|---|---|
+| 경로 우선순위 | 이더넷 → 저장된 Wi-Fi 프로필 → AP 모드 |
+| 결정 시점 | 부팅 시 1 회 (systemd oneshot), 이더넷 down 이벤트마다 재실행 (NetworkManager dispatcher) |
+| 네트워크 관리자 | NetworkManager. 모든 조작은 `nmcli` 로 한다 |
+| 무선 칩 제약 | STA 와 AP 를 동시에 쓰지 못한다 (M.2 RTL8822CE 계열). Wi-Fi client 와 AP 는 상호 배타 상태다 |
+| AP 모드 주소 | `192.168.42.1/24`, 대시보드는 `http://192.168.42.1:8080` |
+| 타임아웃 | LAN 링크 대기 5 s, 프로필당 연결 대기 30 s, 유닛 전체 120 s |
+| 운영자 조작 | 대시보드 Wi-Fi 패널 (`/api/system/wifi/*`) |
+| 원격 접속 | outbound 전용 터널. HTTP(대시보드)와 SSH 두 ingress |
 
-## 3-tier fallback 흐름
+어느 상태에서도 장치 내부 서비스(`bd-*` 컨테이너, 키오스크 화면)는 `localhost` 로 계속
+동작한다. fallback 이 정하는 것은 **바깥에서 들어오는 경로**뿐이다.
+
+## 2. 구성 요소
+
+| 구성 요소 | 위치 | 역할 |
+|---|---|---|
+| `bd-network-fallback.service` | systemd, `Type=oneshot` | 부팅 시 결정 절차를 1 회 실행. `Before=birddetect.service` |
+| `network_fallback.sh` | `/opt/birddetect/infra/jetson/` | 결정 절차 본체. 항상 exit 0 |
+| dispatcher 훅 | `/etc/NetworkManager/dispatcher.d/50-birddetect-fallback` | 이더넷 down 이벤트에서 결정 절차를 다시 실행 |
+| `ap_mode_setup.sh` | 같은 디렉터리 | NetworkManager 프로필 `bd-ap` 를 만들어 올린다 |
+| Wi-Fi 패널 API | `bd-api` 컨테이너 | 스캔, 프로필 등록·삭제, 전환, 상태 조회 |
+| 터널 커넥터 | 호스트 systemd 서비스 | 터널 엣지로 outbound 연결을 유지 |
+
+설정값은 호스트의 `/etc/birddetect.env` 에서 읽는다. 저장소에는 값이 없다.
+
+| 변수 | 기본값 | 의미 |
+|---|---|---|
+| `BD_NETWORK_LAN_WAIT_SEC` | 5 | LAN 링크 대기 시간 |
+| `BD_NETWORK_WIFI_WAIT_SEC` | 30 | 프로필 하나의 연결 대기, autoconnect 대기 |
+| `BD_AP_SSID`, `BD_AP_PASSWORD` | 환경 파일에서 지정 | AP 자격증명. 암호는 8 자 이상 (WPA-PSK) |
+| `BD_WIFI_KNOWN_SSIDS` | 빈 값 | 보조 SSID 목록. 저장 프로필 순회 뒤에만 쓴다 |
+
+## 3. 상태 기계
 
 ```mermaid
-flowchart TD
-  BOOT["부팅 시작"]
-  LAN["5초: LAN (이더넷) 링크 감지"]
-  USELAN["LAN 사용, 종료"]
-  WIFI["저장된 Wi-Fi 순회<br/>BD_WIFI_KNOWN_SSIDS 우선순위, 각 30초 timeout<br/>v1.1: 저장된 프로필을 마지막 연결 시각 순으로 먼저 시도"]
-  AP["AP 모드 fallback<br/>(bd-ap connection)"]
-  JOIN["운영자가 AP 의 SSID 에 접속"]
-  UI["AP 주소의 8080 포트로 UI 사용"]
-  REG["Wi-Fi 관리 패널에서 새 자격증명 등록"]
-  CONN["저장된 프로필의 연결 클릭"]
-  APOFF["AP 종료"]
-  REJOIN["새 Wi-Fi 재접속"]
-  BOOT --> LAN
-  LAN -->|"있으면"| USELAN
-  LAN --> WIFI
-  WIFI -->|"모두 실패"| AP
-  AP --> JOIN --> UI
-  UI --> REG --> CONN --> APOFF --> REJOIN
+stateDiagram-v2
+    state "LAN 링크 확인" as LanProbe
+    state "이더넷" as Lan
+    state "Wi-Fi 상태 확인" as WifiProbe
+    state "저장 프로필 순회" as ProfileScan
+    state "Wi-Fi client" as WifiClient
+    state "AP 모드" as ApMode
+    state "전환 중" as Switching
+    state "로컬 전용" as LocalOnly
+
+    [*] --> LanProbe
+    LanProbe --> Lan: 물리 이더넷 operstate up
+    LanProbe --> WifiProbe: 5 s 경과
+    WifiProbe --> WifiClient: 이미 연결됨 또는 autoconnect 완료
+    WifiProbe --> ProfileScan: 연결 없음
+    WifiProbe --> LocalOnly: Wi-Fi 인터페이스 없음
+    ProfileScan --> WifiClient: 프로필 up 성공
+    ProfileScan --> ApMode: 전부 실패
+    ProfileScan --> LocalOnly: AP 암호 미설정 또는 8자 미만
+    Lan --> LanProbe: 이더넷 down 이벤트 후 2 s
+    ApMode --> Switching: 패널 연결 요청
+    WifiClient --> Switching: 패널 연결 요청
+    Switching --> WifiClient: 프로필 up 성공
+    Switching --> ApMode: up 실패, AP 프로필 재기동
 ```
 
-AP 모드의 값은 다음과 같다.
+| 전이 | 조건 | 시간 상한 |
+|---|---|---|
+| LAN 링크 확인 → 이더넷 | 관리 대상 물리 이더넷 중 하나의 `operstate` 가 `up` | 1 s 간격 5 회 |
+| Wi-Fi 상태 확인 → Wi-Fi client | NetworkManager 의 autoconnect 가 이미 연결했거나 연결 중이던 것이 완료 | 30 s |
+| 저장 프로필 순회 → Wi-Fi client | `nmcli connection up id <프로필>` 성공 | 프로필당 30 s |
+| 저장 프로필 순회 → AP 모드 | 저장 프로필과 보조 목록이 전부 실패 | — |
+| 이더넷 → LAN 링크 확인 | dispatcher 가 이더넷 `down` 또는 `pre-down` 을 받고 `bd-ap` 가 활성이 아님 | 이벤트 후 2 s |
+| AP 모드, Wi-Fi client → 전환 중 | `POST /api/system/wifi/apply` | — |
+| 전환 중 → Wi-Fi client | 대상 프로필 up 성공 | 45 s |
+| 전환 중 → AP 모드 | 대상 프로필 up 실패. `bd-ap` 를 다시 올린다 | 15 s |
 
-```
-SSID: <AP-SSID>          (env: BD_AP_SSID)
-Pass: <AP-PASSWORD>       (env: BD_AP_PASSWORD, 8자+)
-IP:   <edge-ap-ip>        (default 192.168.42.1)
-```
+불변식은 둘이다.
 
-운영자는 SSID `<AP-SSID>` 에 접속해 `http://<edge-ap-ip>:8080` 로 UI 를 쓴다. Wi-Fi 관리
-패널에서 새 자격증명을 등록하고 저장된 프로필의 "연결" 을 누르면, AP 가 종료되고 새
-Wi-Fi 로 다시 접속한다. v1.1 에서 바뀐 Wi-Fi 시도 순서는 아래 v1.1 절에 적었다.
+- **결정 절차는 실패로 끝나지 않는다.** 모든 분기가 exit 0 이므로 `birddetect.service` 의
+  기동을 막지 않는다. 경로를 하나도 잡지 못한 경우가 "로컬 전용" 상태이고, 이때도 키오스크
+  화면은 동작한다.
+- **전환 요청은 접속 경로를 0 개로 남기지 않는다.** 대상 연결이 실패하면 AP 로 되돌아간다.
 
-### 하드웨어 제약 (반복 명시)
+범위: dispatcher 는 이더넷 down 만 다룬다. AP 모드에서 벗어나는 전이는 패널의 "연결"과
+재부팅(결정 절차 재실행) 둘이다.
 
-Jetson 의 Wi-Fi 칩 (예: M.2 RTL8822CE) 은 STA 와 AP 를 동시에 쓸 수 없다.
-**AP 가 활성인 동안에는 Wi-Fi 로 인터넷을 쓸 수 없다.** LAN 이 fallback out 이다. 다만
-AP 활성 중에도 로컬 서비스 (bd-*, kiosk) 는 계속 운영되므로 시연에는 문제가 없다.
-
----
-
-## `bd-network-fallback.service` (부팅 시 1회)
+## 4. 부팅 결정 절차
 
 ```ini
+# bd-network-fallback.service (발췌)
 [Unit]
-Description=Bird Detect — 부팅 네트워크 fallback (LAN → Wi-Fi → AP)
 After=NetworkManager.service
 Before=birddetect.service network-online.target
 Wants=NetworkManager.service
@@ -85,128 +113,100 @@ ExecStart=/usr/bin/bash /opt/birddetect/infra/jetson/network_fallback.sh
 TimeoutStartSec=120
 ```
 
-- `Type=oneshot + RemainAfterExit=yes` — 부팅 시 1회 실행한 뒤 유닛을 활성 상태로
-  유지한다.
-- `Before=birddetect.service` — compose (bd-*) 가 기동하기 전에 네트워크 결정을 반드시
-  끝낸다.
-- 실패해도 의존 서비스를 막지 않는다. 이때는 오프라인 상태로 진입한다. AP 도 뜨지 못하면
-  로컬 접속만 가능하다.
+`Before=birddetect.service` 로 컨테이너 스택이 뜨기 전에 경로 결정을 끝낸다. 절차는 다음
+순서다.
 
-## NM dispatcher hook (LIVE LAN down 감지)
+1. **LAN 링크 확인.** 1 s 간격으로 최대 5 회, 물리 이더넷의 `operstate` 를 읽는다.
+2. **Wi-Fi 인터페이스 확인.** 없으면 AP 도 만들 수 없으므로 여기서 끝낸다.
+3. **autoconnect 존중.** Wi-Fi 가 이미 `connected` 이면 그대로 쓴다. 연결 중
+   (`connecting`, `config`, `ip-config`, `ip-check`, `secondaries`)이면 끼어들지 않고 최대
+   30 s 기다린다.
+4. **저장 프로필 순회.** autoconnect 가 켜진 Wi-Fi 프로필을 마지막 연결 시각 내림차순으로
+   하나씩 올린다. `bd-ap` 는 제외한다.
+5. **보조 목록.** `BD_WIFI_KNOWN_SSIDS` 중 4 에서 시도하지 않은 것만 올린다.
+6. **재확인.** 순회 도중 autoconnect 가 붙었으면 그 연결을 쓴다.
+7. **AP 모드.** 암호가 8 자 이상일 때만 `ap_mode_setup.sh` 를 실행한다.
 
-부팅 시 1회 실행하는 fallback 만으로는 LIVE LAN 뽑기 시나리오를 잡지 못한다. 시연 중에
-유선을 빼도 Wi-Fi/AP 로 자동 전환되지 않아 재부팅해야 하는 문제가 있었다. 이 훅은
-2026-07-13 에 새로 추가했다.
-
-배치 경로는 `/etc/NetworkManager/dispatcher.d/50-birddetect-fallback` 이다 (root:root,
-0755). NetworkManager 는 world-writable 스크립트를 조용히 거부하므로 이 권한이 필수다.
-
-핵심 필터 로직은 다음과 같다.
+LAN 판정은 인터페이스 종류만으로 하지 않는다. `nmcli` 는 컨테이너의 veth, 브리지, USB
+gadget 도 `ethernet` 으로 보고하고, veth 는 케이블과 무관하게 항상 up 이다. 그래서 관리 대상이
+아닌 것과 가상 인터페이스를 이름 접두사로 걸러 낸 뒤 링크 상태를 읽는다.
 
 ```bash
-IFACE="${1:-}"
-ACTION="${2:-}"
+# network_fallback.sh (발췌)
+_check_lan_up() {
+  for iface in $(nmcli -t -f DEVICE,TYPE,STATE device | \
+                  awk -F: '$2=="ethernet" && $3!="unmanaged" && \
+                           $1!~/^(veth|docker|br-|l4tbr|usb)/ {print $1}'); do
+    state=$(cat "/sys/class/net/${iface}/operstate" 2>/dev/null || echo "unknown")
+    if [[ "${state}" == "up" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
-# 이더넷 인터페이스만 대상
-[[ "${IFACE}" =~ ^(eno|eth|enp|enx) ]] || exit 0
-# 로컬 브릿지·가상 인터페이스 제외
-[[ "${IFACE}" =~ ^(docker|br-|veth|l4tbr) ]] && exit 0
+# 저장 프로필 — 마지막 연결 시각(TIMESTAMP) 내림차순
+nmcli -t -f NAME,TYPE,AUTOCONNECT,TIMESTAMP connection show | \
+  awk -F: '$2=="802-11-wireless" && $3=="yes"{print $4 ":" $1}' | \
+  sort -t: -k1,1nr | cut -d: -f2-
+```
+
+Wi-Fi 설정의 원천은 NetworkManager 의 저장 프로필 하나다. 대시보드에서 등록한 프로필이
+곧 부팅 경로의 후보가 되고, `TIMESTAMP` 는 NetworkManager 가 연결에 성공할 때마다 갱신하므로
+"마지막에 쓰던 Wi-Fi" 가 먼저 시도된다. 패널은 모든 프로필을 같은 autoconnect 우선순위(0)로
+등록한다. 우선순위가 같아야 마지막 연결 순서가 선택 기준이 된다.
+
+## 5. 런타임 감시 — NetworkManager dispatcher
+
+부팅 유닛은 oneshot 이라 한 번만 돈다. 운영 중의 유선 이탈은 dispatcher 훅이 받는다.
+NetworkManager 는 인터페이스 이벤트마다 훅을 `<인터페이스> <액션>` 인자로 호출한다.
+
+```bash
+# 50-birddetect-fallback (발췌)
+IFACE="${1:-}"; ACTION="${2:-}"
+
+[[ "${IFACE}" =~ ^(eno|eth|enp|enx) ]] || exit 0          # 이더넷만
+[[ "${IFACE}" =~ ^(docker|br-|veth|l4tbr) ]] && exit 0    # 브리지·가상 인터페이스 제외
 
 case "${ACTION}" in
   down|pre-down)
-    # bd-ap 이 이미 activated 면 재실행 skip (접속된 폰 drop 방지).
     if nmcli -t -f NAME,DEVICE,STATE connection show --active 2>/dev/null \
         | grep -q "^bd-ap:"; then
-      exit 0
+      exit 0                                               # AP 가 이미 활성
     fi
-    # NM dispatcher timeout 회피 — background + sleep.
-    # nohup 대신 setsid 로 세션 분리: NM 프로세스 종료 후에도 계속 실행.
     setsid bash -c "sleep 2 && /opt/birddetect/infra/jetson/network_fallback.sh" \
         >> /var/log/bd-fallback.log 2>&1 </dev/null &
     ;;
 esac
+exit 0
 ```
 
-주요 결정:
+| 결정 | 근거 |
+|---|---|
+| 이더넷 접두사만 통과 | Wi-Fi 이벤트로 훅이 다시 불리면 결정 절차가 자기 자신을 유발한다 |
+| 가상 인터페이스 제외 | veth 는 컨테이너가 재기동할 때마다 up/down 이벤트를 낸다 |
+| `bd-ap` 활성 시 건너뜀 | AP 프로필은 삭제 후 재생성하므로, 다시 실행하면 접속해 있던 클라이언트가 끊긴다 |
+| `setsid` 로 분리해 백그라운드 실행 | dispatcher 는 훅이 즉시 반환하기를 요구한다. 세션을 분리하면 호출자가 끝나도 절차가 완주한다 |
+| 2 s 지연 | 연속으로 오는 이벤트가 가라앉은 뒤 한 번만 판정한다 |
 
-- **이더넷만 대상으로 한다.** Wi-Fi 이벤트로 이 훅이 다시 호출되면 루프에 빠질 위험이
-  있다. `eno/eth/enp/enx` prefix 만 허용한다.
-- **veth/docker/br-/l4tbr blacklist.** Docker 컨테이너의 veth 는 컨테이너 통신용이라
-  up/down 이 잦다. 걸러내지 않으면 컨테이너가 재기동할 때마다 fallback 이 다시 실행된다.
-- **`bd-ap` 가 activated 이면 건너뛴다.** AP 를 다시 만들면 `ap_mode_setup.sh` 가
-  `nmcli connection delete → add` 로 재시작하면서 접속해 있던 폰이 모두 끊긴다. LAN down
-  이벤트가 실제 물리적 케이블 제거일 수 있지만, AP 가 활성 중이면 fallback 결과가 이미
-  반영된 상태다.
-- **background + setsid.** NM dispatcher 는 스크립트가 blocking 이면 자체 timeout 에
-  걸리므로 즉시 return 해야 한다. `nohup` 대신 `setsid` 로 새 세션을 만든다. 그러면 NM
-  프로세스가 종료해도 자식 프로세스는 살아남아 fallback 을 끝까지 실행한다.
-- **2초 sleep.** NM 이벤트가 안정되기를 기다린다. 연속 dispatch 를 막기 위해서다.
+훅 파일은 `root:root`, `0755` 로 설치한다. NetworkManager 는 world-writable 이거나 소유자가
+맞지 않는 dispatcher 스크립트를 실행하지 않고 건너뛴다.
 
----
+## 6. AP 모드 구성
 
-## 회귀 스토리: veth 오판 (2026-07-13)
+`hostapd` 를 직접 띄우지 않고 NetworkManager 의 AP 프로필을 쓴다. `ipv4.method shared` 가
+DHCP 서버(dnsmasq)와 NAT 규칙을 NetworkManager 관리 아래에 함께 올린다.
 
-fallback.sh 의 `_check_lan_up` 은 처음에 이렇게 되어 있었다.
-
-```bash
-for iface in $(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="ethernet"{print $1}'); do
-    state=$(cat "/sys/class/net/${iface}/operstate" 2>/dev/null || echo "unknown")
-    [[ "${state}" == "up" ]] && return 0
-done
-```
-
-**증상**: LAN 케이블을 뽑아도 Wi-Fi/AP 로 전환되지 않았다.
-
-**원인**: `nmcli` 는 Docker 컨테이너의 `veth*` / `docker0` / `br-*` / `l4tbr*` / usb
-gadget 을 모두 "ethernet" type 으로 돌려준다. veth 는 컨테이너 통신용이라 실제 LAN 과
-무관하게 항상 up 이다. 그래서 함수가 일찍 return 했고 Wi-Fi/AP 가 발동하지 않았다.
-
-**조치**: 인터페이스를 고르는 줄을 다음과 같이 바꿨다.
+| 항목 | 값 |
+|---|---|
+| 프로필 이름 | `bd-ap` (`mode ap`, `autoconnect yes`) |
+| 대역 | `bg` (2.4 GHz). 단말 호환성을 우선한다 |
+| 보안 | WPA-PSK |
+| 주소 | `192.168.42.1/24`, `ipv4.method shared` |
+| 자격증명 | 환경 변수로만 전달한다 |
 
 ```bash
-for iface in $(nmcli -t -f DEVICE,TYPE,STATE device | \
-                awk -F: '$2=="ethernet" && $3!="unmanaged" && \
-                         $1!~/^(veth|docker|br-|l4tbr|usb)/ {print $1}'); do
-```
-
-- `STATE!=unmanaged` 필터 — NM 이 관리하지 않는 인터페이스 제외
-- `veth|docker|br-|l4tbr|usb` blacklist — 컨테이너/브릿지/tethering 제외
-
-dispatcher hook 의 필터도 같은 이유로 동일한 blacklist 를 갖는다. up/down 이벤트는
-veth 에서도 발생하기 때문이다.
-
----
-
-## Remote SSH 전략
-
-두 채널을 병행한다.
-
-| 채널 | 용도 | 안정성 | 주소 |
-|---|---|---|---|
-| LAN SSH | 기본 (사무실/현장 같은 LAN) | 높음 | `ssh jetson` (LAN IP) |
-| Cloudflare tunnel | 원격지 (사용자 명시 요청 시) | 배포 중 흔들림 | `ssh jetson-cf` (`<cf-tunnel>`) |
-
-- **LAN 이 우선이다.** 사용자 memory 규칙에 따라, 원격지 지시가 명시적이지 않으면
-  `jetson-cf` 는 쓰지 않는다. 개발 중의 튜닝 반복은 LAN 쪽이 지연이 낮고 안정적이다.
-- **CF tunnel 은 Docker rebuild + restart 순간에 흔들린다.** cloudflared 컨테이너가
-  compose 재기동에 함께 흔들려 SSH 세션이 순간적으로 끊긴다. 배포 중에는 LAN 이 필수다.
-
-Cloudflare tunnel 은 방화벽 뒤의 사무실에서 원격지 시연장의 장비에 접근해야 할 때만
-가치가 있다. 원 저장소는 tunnel token 을 `/etc/birddetect.env` 에 두고, cloudflared
-컨테이너가 SSH (22/tcp) 를 `<cf-tunnel>` 호스트 이름으로 노출한다. Public IP 나
-포트포워딩 없이 outbound 연결만 쓴다.
-
----
-
-## AP 모드 (`ap_mode_setup.sh`)
-
-3-tier fallback 의 마지막 단계다. `hostapd` 를 직접 실행하지 않고 NetworkManager 의
-`mode ap` + `ipv4.method shared` 를 쓴다. 이렇게 해서 dnsmasq DHCP 와 iptables NAT 를
-NM 이 자동으로 설정하게 한다.
-
-핵심 nmcli 절차를 요약하면 다음과 같다.
-
-```bash
+# ap_mode_setup.sh (발췌)
 nmcli connection add type wifi ifname "${IFNAME}" con-name "${CON_NAME}" \
   autoconnect yes ssid "${SSID}" mode ap
 
@@ -220,112 +220,111 @@ nmcli connection modify "${CON_NAME}" \
 nmcli connection up "${CON_NAME}"
 ```
 
-전제:
+AP 가 활성인 동안 무선으로는 상위망에 나가지 못한다(칩 제약). 운영자는 휴대폰이나
+노트북을 AP 에 붙여 대시보드를 열고, Wi-Fi 패널로 다음 경로를 지정한다.
 
-- Wi-Fi 칩 firmware 가 AP 모드를 지원해야 한다 (`iw list` 의 `Supported interface modes`
-  에 AP).
-- PASSWORD 는 최소 8자여야 한다 (WPA-PSK 요건). fallback.sh 가 미리 검증하고, 실패하면
-  일찍 종료해 오프라인 상태로 진입한다.
-- SSID / PASSWORD 는 환경변수로만 전달한다. git 에는 평문이 없다. 값은
-  `/etc/birddetect.env` 안에 보관한다 (root read-only 권한).
+## 7. 대시보드 Wi-Fi 패널
 
-비활성화할 때는 `sudo nmcli connection down bd-ap` / `sudo nmcli connection delete bd-ap`
-를 쓴다.
+`bd-api` 컨테이너 안의 `nmcli` 가 호스트의 NetworkManager 를 D-Bus 로 조작한다. 이미지에
+`network-manager` 패키지를 넣고, 호스트의 system bus 소켓과 NetworkManager 상태 디렉터리를
+컨테이너에 bind mount 한다. 컨테이너의 네트워크는 기본 bridge 그대로 둔다.
 
----
+| 엔드포인트 | 동작 |
+|---|---|
+| `GET /api/system/wifi/scan` | 능동 스캔(20 s 상한). 거부되면 캐시된 목록으로 응답하고 `rescanned=false` 와 안내문을 싣는다. SSID 중복 제거, 신호 세기 내림차순 |
+| `GET /api/system/wifi/saved` | 저장된 Wi-Fi 프로필과 autoconnect 여부 |
+| `POST /api/system/wifi/add` | 프로필을 **저장만** 한다. SSID 1~63 자, 암호 8~63 자 검증. 같은 이름은 교체 |
+| `DELETE /api/system/wifi/{ssid}` | 프로필 삭제 |
+| `POST /api/system/wifi/apply` | `bd-ap` 를 내리고 지정 프로필을 올린다. 실패하면 `bd-ap` 를 다시 올린다 |
+| `GET /api/system/wifi/status` | 현재 연결 이름과 AP 모드 여부. 패널 머리말에 "연결: …" 또는 "AP 모드" 로 표시 |
 
-## 운영자 UI 의 Wi-Fi 관리 (`/api/system/wifi/*`)
+등록과 연결을 분리한 것이 핵심이다. 패널의 주 용도는 AP 모드에서 새 Wi-Fi 를 알려 주는
+일인데, 그때 무선은 AP 로 쓰이는 중이다. 등록이 곧 연결이면 등록하는 순간 운영자의 접속이
+끊긴다. AP 모드이거나 직전 스캔 직후에는 NetworkManager 가 능동 스캔을 거부하므로 스캔은
+캐시로 물러난다. `bd-ap` 는 예약 이름이라 등록과 전환 대상에서 거부한다.
 
-컨테이너 `bd-api` 안의 nmcli 가 host NetworkManager 를 DBus 로 직접 조작한다. 이 구성은
-2026-07-01 수정으로 자리 잡았다.
-
-- Dockerfile 에 `network-manager` 패키지 추가 (컨테이너 안 nmcli)
-- compose 에 `/run/dbus/system_bus_socket` + `/var/run/NetworkManager` bind mount
-  (컨테이너 nmcli 가 host NM 을 DBus 로 조작)
-
-가능한 동작은 다음과 같다.
-
-- 주변 SSID 스캔 (신호 세기 표시)
-- 새 자격증명 등록 (SSID + 8자+ 암호)
-- 저장된 프로필 목록 (autoconnect 상태 포함, "연결" / "삭제" 버튼)
-- 현재 상태 (헤더에 "연결: `<SSID>`" 또는 "AP 모드")
-
-host 쪽 wrapper (`/usr/local/bin/bd-nmcli-helper`, sudoers whitelist) 는 감사 로그가
-필요할 때만 쓴다. 기본은 DBus 직접 접근이다.
-
----
-
-## v1.1 — 현장에서 고친 것 (2026-10)
-
-유선이 없는 현장에서 폰 핫스팟으로 운영하면서 세 가지가 드러났다.
-
-### 부팅 Wi-Fi 는 "마지막에 붙었던 것" 먼저
-
-v1.0 의 부팅 스크립트는 환경변수에 적어 둔 SSID 목록만 순서대로 시도했다. 현장에서
-대시보드로 새 Wi-Fi 를 등록해 잘 쓰다가도, 재부팅하면 그 SSID 가 목록에 없어 AP
-모드로 떨어졌다. UI 로 한 설정이 부팅 경로에 반영되지 않는 구조였다.
-
-바꾼 것:
-
-```
-부팅
-  ├─ LAN 링크 확인
-  ├─ NetworkManager 의 자동 연결이 진행 중이면 끝날 때까지 대기
-  ├─ 저장된 프로필을 마지막 연결 시각 내림차순으로 시도
-  ├─ (보조) 환경변수 목록
-  └─ 전부 실패 → AP
+```mermaid
+sequenceDiagram
+    participant UI as 브라우저
+    participant API as bd-api
+    participant NM as NetworkManager
+    UI->>API: POST /api/system/wifi/apply
+    API->>NM: connection down bd-ap
+    Note over UI,NM: AP 로 붙어 있던 단말은 이 시점에 끊긴다
+    API->>NM: connection up id 대상 프로필
+    alt 45 s 안에 연결 성공
+        NM-->>API: 성공
+        API-->>UI: 200 ok
+    else 실패
+        API->>NM: connection up bd-ap
+        API-->>UI: 400 연결 실패, AP 모드로 복귀
+    end
 ```
 
-- NM 의 자동 연결이 이미 진행 중이면 스크립트는 끼어들지 않고 기다린다.
-- 패널에서 등록하는 프로필의 우선순위를 전부 같게 두었다. 우선순위가 다르면 "마지막
-  연결" 순서가 무시된다.
+`nmcli -t` 출력은 필드 안의 `:` 를 `\:` 로 내보내므로, 파서는 escape 되지 않은 `:` 에서만
+자른다. 감사 로그가 필요한 배치를 위해 호스트 쪽 whitelist wrapper(`bd-nmcli-helper`,
+허용 명령 `scan` `list` `status` `add` `delete` `up` `down`, 호출마다 syslog 기록)를 함께
+둔다. 기본 경로는 D-Bus 직접 접근이다.
 
-원칙: **설정 경로가 둘이면 하나가 다른 하나를 모른다.** 환경변수 목록과 UI 등록이
-따로 놀았다. 진실의 원천을 NM 의 저장 프로필 하나로 모았다.
+## 8. 원격 접속 구조
 
-### Wi-Fi 패널 버그 둘
+```mermaid
+flowchart LR
+    DEV["개발 PC"]
+    HUB["외부 GPU 노드<br/>주기 백업"]
+    WEB["원격 브라우저"]
+    FIELD["현장 단말"]
+    EDGE["터널 엣지"]
+    subgraph JETSON["Jetson"]
+        CONN["터널 커넥터<br/>systemd"]
+        SSHD["sshd 22"]
+        API["bd-api 8080"]
+    end
+    DEV -->|"SSH, 같은 LAN"| SSHD
+    DEV -->|"SSH over 터널"| EDGE
+    HUB -->|"SSH over 터널"| EDGE
+    WEB -->|"HTTPS"| EDGE
+    CONN ==>|"outbound 연결 유지"| EDGE
+    CONN -->|"HTTP ingress"| API
+    CONN -->|"SSH ingress"| SSHD
+    FIELD -->|"같은 LAN 또는 AP 192.168.42.1"| API
+```
 
-- **자격증명 등록 실패.** 등록을 "지금 그 Wi-Fi 에 연결" 명령으로 구현해 두었는데
-  인자 오류로 매번 실패하고 있었다. 고치면서 등록은 **프로필 저장만** 하도록 바꿨다.
-  연결은 목록의 "연결" 버튼이 따로 한다. AP 모드에서 등록하는 것이 주 용도인데,
-  그때는 무선이 AP 로 쓰이는 중이라 등록과 연결을 묶을 이유가 없다.
-- **스캔 거부.** AP 모드이거나 직전 스캔 직후에는 능동 스캔이 거부된다. 캐시된
-  결과로 폴백하고, 화면에 그 사실을 적는다.
+| 채널 | 용도 | 성질 |
+|---|---|---|
+| LAN SSH | 같은 망에서의 개발과 배포. 기본 채널 | 지연이 낮다. 스택 재시작의 영향을 받지 않는다 |
+| 터널 SSH | 원격지 관리, 외부 노드의 주기 백업 | Jetson 이 어느 망에 있든 같은 방법으로 닿는다 |
+| 터널 HTTP | 원격 대시보드 | 요청 1 건 왕복이 약 1.1 s 로 측정됐다. 대시보드는 이 경로에서 동기화 스트림을 쓴다 ([`dashboard.md`](./dashboard.md)) |
+| AP / LAN HTTP | 현장 단말 | 상위망 없이 동작한다 |
 
-### 전환에 실패하면 AP 로 돌아온다
+- **연결 방향.** 터널 커넥터가 Jetson 에서 바깥으로 연결을 열어 둔다. 인바운드 포트,
+  공인 주소, 포트 포워딩이 필요 없고 NAT 뒤에서도 동작한다.
+- **ingress.** HTTP 는 `localhost:8080`, SSH 는 `localhost:22` 로 넘긴다. 그 밖의 요청은 404 다.
+- **SSH 인증.** 키 전용이다. 비밀번호 로그인과 keyboard-interactive 를 끈다. 터널 엣지의
+  접근 정책(신원 인증, 세션 만료)을 한 층 더 둘 수 있다.
+- **대시보드 인증.** 터널과 AP 로 들어온 요청은 PIN 게이트를 지난다
+  ([`dashboard.md`](./dashboard.md) 인증 절).
+- **배포 채널.** 이미지 빌드와 스택 재시작은 LAN SSH 로 한다
+  ([`operations.md`](./operations.md)).
 
-"연결" 을 누르는 순간 현재 접속(AP 든 다른 Wi-Fi 든)이 끊긴다. 암호가 틀렸거나 신호가
-약해 새 연결이 실패하면, v1.0 에서는 장치가 아무 네트워크에도 없는 상태로 남았다.
-원격이면 그대로 접근 불가다. 실패 시 AP 프로필을 다시 올리게 했다.
+## 9. 타이밍 예산과 확인된 동작
 
-원격에서 이 전환을 시험하는 일 자체도 문제다. 전환 순간 SSH 세션이 끊기므로,
-전환 명령을 세션과 분리된 일회성 유닛으로 띄우고 로그를 남긴 뒤 새 경로로 다시
-접속해 결과를 읽었다.
+| 구간 | 상한 |
+|---|---|
+| 부팅 → 이더넷 확정 | 5 s |
+| 프로필 하나의 성공·실패 판정 | 30 s |
+| 유선 이탈 → 결정 절차 시작 | 이벤트 후 2 s |
+| 패널 전환 → 성공 또는 AP 복귀 | 45 s + 15 s |
+| 부팅 유닛 전체 | 120 s (`TimeoutStartSec`) |
 
----
+- 유선이 없는 현장에서 휴대폰 핫스팟을 상위망으로 써서 운영했다. 대시보드로 등록한
+  프로필이 재부팅 뒤 첫 후보로 올라온다.
+- 전환 실패 시의 AP 복귀는, 전환 명령을 접속 세션과 분리된 일회성 유닛으로 실행해
+  로그로 확인했다.
 
-## 트러블슈팅
+## 관련 문서
 
-- **`bd-network-fallback.service` 실행 안 됨**
-  `sudo journalctl -u bd-network-fallback -b --no-pager | tail -30`
-
-- **항상 AP 모드로 떨어짐**
-  - LAN 케이블 접촉 불량: `ip link show eno1`
-  - 저장된 Wi-Fi SSID 오타: `nmcli connection show`
-  - v1.1: 부팅 스크립트가 옛 버전인지 확인 (UI 로 등록한 프로필을 시도하지 않는 버전)
-
-- **UI Wi-Fi 스캔 503**
-  - 컨테이너 안 nmcli 미설치 (초기 배포 문제, 2026-07-01 수정으로 해소)
-  - 확인: `sudo docker exec bd-api nmcli device status`
-
-- **LAN 뽑아도 Wi-Fi/AP 로 전환 안 됨**
-  dispatcher hook 의 배치를 확인한다.
-  ```bash
-  ls -l /etc/NetworkManager/dispatcher.d/50-birddetect-fallback
-  # → -rwxr-xr-x root root  (0755, root:root)
-  ```
-  world-writable 이거나 owner 가 잘못되어 있으면 NM 이 조용히 건너뛴다.
-
-- **NM dispatcher hook 이 컨테이너 재기동마다 발동**
-  veth blacklist 필터를 확인한다. `docker/br-/veth/l4tbr` prefix 가 제외되지 않으면
-  루프에 빠진다.
+- [`operations.md`](./operations.md) — systemd 유닛, 배포 채널, 생존 감시 계층
+- [`dashboard.md`](./dashboard.md) — Wi-Fi 패널, 동기화 스트림, 인증
+- [`architecture.md`](./architecture.md) — 프로세스 구성과 포트
+- [`hardware.md`](./hardware.md) — 부품 구성

@@ -1,447 +1,350 @@
-# Architecture
+# Architecture — 시스템 아키텍처
 
-하드웨어 구성은 Jetson Orin Nano, 제어 MCU, USB 카메라·마이크, Pelco-D PTZ, 800 mW
-녹색 레이저다. 이 문서는 개인 상생 프로젝트로 진행 중인
-**KOLAS 인증 준비 조류 방제 시스템**의 실제 운영 코드 설계를 담은 스냅샷이다.
-
-> **v1.1 (2026-11) 표시에 대해.** 본문은 v1.0(2026-07) 시점의 기록이다. 그 뒤 바뀐
-> 곳에는 `v1.1:` 로 시작하는 줄을 달았다. 가장 큰 변화는 제어 MCU 가 Arduino Mega
-> 에서 ESP32-S3 제어보드로 바뀌고 PTZ 가 그 보드를 거치게 된 것, 추론 입력이 1280 이
-> 된 것, 연속 녹화가 생긴 것이다. 전체 목록은 [`changes-v1.1.md`](./changes-v1.1.md).
-
-이 문서에서 읽을 것은 다음과 같다.
-
-- 왜 8 개 프로세스로 나눴는가, 그리고 왜 이것이 하나의 파이썬 프로세스보다 유지 가능한가
-- ZMQ pub/sub 토폴로지: 어느 서비스가 무엇을 발행하고 구독하는가
-- Docker Compose + systemd 조합의 역할 분담
-- SQLite WAL 저장 계층 (KOLAS 정량 증거 유지)
-- Heartbeat 기반 서비스 감시
-
-이 문서는 튜토리얼이 아니다. 이 저장소는 클론해서 그대로 돌아가지 않는다. 실제
-하드웨어가 필요하기 때문이다. 대신 "왜 이렇게 쪼갰는가" 의 근거를 읽는 용도다.
+> Jetson Orin Nano 한 대에서 도는 8 개 프로세스의 구조, 프로세스 사이의 데이터 평면, 배포 단위,
+> 저장 계층을 적는다. 필드 단위의 계약은 [`messages.md`](./messages.md) 가 정본이고, 이 문서는
+> 구조와 그 근거를 다룬다. 부품은 [`hardware.md`](./hardware.md), 모델은 [`models.md`](./models.md).
 
 ---
 
-## 1. 시스템 요구사항
+## 1. 개요
 
-### 실시간 예산
+| 항목 | 값 |
+|---|---|
+| 역할 | 카메라 프레임과 마이크 입력에서 유해조류를 탐지·추적하고, 팬·틸트·레이저·천적음을 구동하며, 모든 사건을 기록한다 |
+| 실행 단위 | 컨테이너 7 개 + 제어보드 펌웨어 1 개 |
+| 컴퓨터 | NVIDIA Jetson Orin Nano Super 8 GB, JetPack 6 (L4T R36), 25 W 모드 |
+| 입력 | USB UVC 카메라 1280×720 @ 5 fps, USB 오디오 어댑터의 마이크 입력 (16 kHz mono) |
+| 출력 | Pelco-D 팬·틸트 명령, 레이저 PWM, 천적음 재생, SQLite 기록, mp4 영상, 대시보드 (HTTP 8080) |
+| 프레임 전달 | POSIX 공유 메모리 링 8 슬롯. 메시지에는 화소 대신 슬롯 참조가 실린다 |
+| 이벤트 전달 | ZeroMQ pub/sub over TCP, msgpack |
+| 추론 호출 | gRPC 양방향 스트림 |
+| 저장 | SQLite WAL 단일 파일 (스키마 v11), 영상은 ffmpeg libx264 mp4 |
+| 배포 | Docker Compose + systemd, 이미지 2 종 |
+| 프레임 간격 | 200 ms. 추론은 p50 67 ms / p95 82 ms |
+| 탐지 → 제어보드 응답 | 평균 426 ms, 최대 598 ms (3 프레임 확정 포함) |
 
-USB 카메라를 640×480 @ 5–15 fps 로 캡처한다. `capture → inference → perception → control`
-파이프라인은 end-to-end **200 ms 이하**가 목표다. 레이저가 새의 반응 시간에 맞물려야
-회피 자극이 되기 때문이다. 아래 표는 Jetson Orin Nano 8 GB · 15 W 모드 기준이다.
+---
 
-v1.1: 지금은 1280×720 @ 5 fps 로 잡고 추론 입력도 1280 이다. 탐지에서 명령까지의
-실측은 [`results.md`](./results.md) 에 있다. 평균 426 ms 이고, 그 대부분은 통신이
-아니라 3 프레임 연속 확인에 쓰인다.
+## 2. 구성 요소
 
-| 단계 | 백엔드 | 예산 |
+| 구분 | 부품·라이브러리 | 설정 |
 |---|---|---|
-| capture | V4L2 (opencv) | ≤ 20 ms |
-| inference | TensorRT FP32 YOLOv11n | 30–60 ms |
-| perception | IoU greedy tracker + policy | ≤ 5 ms |
-| control | Pelco-D over RS-485 + Mega USB-CDC | 20–80 ms (기계 지연) |
-
-v1.1: 추론 입력을 1280×1280 으로 올렸다. inference 실측은 p50 67 ms / p95 82 ms 로
-표의 예산을 넘지만, 운영 프레임률이 5 fps 라 프레임 간격(200 ms) 안에 들어온다.
-작은 새를 잡는 쪽을 택했다 ([`perception.md`](./perception.md)).
-
-### 원격지 무인 운영
-
-24 시간 켜 두는 것을 전제로 설계했다. 그래서 다음을 지킨다.
-
-- 모든 프로세스는 격리된 컨테이너에서 돈다. 하나가 죽어도 나머지는 살아남는다.
-- 실행 중 튜닝은 재시작 없이 한다. 슬라이더, 종별 토글, 클립 저장 스위치는 SQLite KV 로
-  runtime_state 에 반영하고 매 프레임 조회한다.
-- 디스크는 로테이션한다. 로그는 json-file 30 MB × 3 이고, 클립은 systemd 타이머가
-  매일 로테이션한다.
-  - v1.1: 클립 로테이션은 recorder 안의 7 일 / 80 GB 보존 스윕으로 옮겼고, systemd
-    타이머는 껐다. 두 정책이 같이 돌다 녹화본을 잃은 경위는 [`recorder.md`](./recorder.md).
-- 네트워크에는 fallback 이 있다. LIVE LAN 이 죽으면 dispatcher hook 이 백업 AP 로
-  자동 전환한다.
-
-### 하드웨어 통합
-
-한 노드에 4 종류의 서로 다른 시리얼/USB 장치가 붙는다.
-
-- `/dev/video0` — USB 웹캠 (V4L2)
-- `/dev/snd` — USB 마이크 + USB DAC/스피커 (ALSA)
-- `/dev/ttyTHS1` — Pelco-D PTZ 컨트롤러 (RS-485)
-- `/dev/ttyCH341USB0` — Arduino Mega (USB-CDC, 레이저 릴레이 + 스텝모터)
-
-v1.1: 시리얼 장치는 하나로 줄었다. ESP32-S3 제어보드가 스텝모터·레이저와 함께
-RS-485 를 갖고 있어, PTZ 프레임도 같은 USB 링크로 보내면 보드가 중계한다. 단일 owner
-규칙은 그대로고 owner 도 여전히 bd-control 이다.
-
-각 장치는 **단일 owner 컨테이너**에만 마운트한다. 시리얼 충돌을 실제로 겪은 뒤에
-확정한 규칙이다. bd-api 와 bd-control 이 같은 PTZ 를 동시에 열어 명령 순서가 섞인
-일이 있었다.
+| 런타임 | Python 3.10, uv workspace | lock 파일 하나. 멤버 16 개 중 7 개가 컨테이너로 돈다 |
+| 공용 이미지 | `arm64v8/python:3.10-slim-bookworm` 기반 | ffmpeg, v4l-utils, PortAudio, ALSA 플러그인 포함 |
+| 추론 이미지 | `nvcr.io/nvidia/l4t-jetpack:r36.4.0` 기반 | TensorRT 10.x, CUDA 12.x, cuda-python 12 |
+| 프레임 버스 | `multiprocessing.shared_memory` + numpy view | `/dev/shm`, 8 슬롯 × 2,764,800 B (약 22 MB) |
+| 이벤트 버스 | pyzmq (≥ 25) PUB/SUB, msgpack (≥ 1.0), Pydantic v2 | TCP 포트 5556~5570 |
+| RPC | grpcio (≥ 1.62), protobuf (≥ 4.25) | proto3 `birddetect.inference.v1`, 포트 50051 |
+| 저장 | SQLite, ffmpeg libx264 | WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. 영상은 mp4 |
+| 음향 런타임 | tflite-runtime (YAMNet), onnxruntime (head), PortAudio | `numpy<2` 고정, ALSA dsnoop 공유 캡처 |
+| API | FastAPI, uvicorn | REST, WebSocket, MJPEG |
+| 로그 | structlog JSON Lines → Docker json-file | 컨테이너당 10 MB × 3 파일 |
+| 제어보드 링크 | pyserial, hwlink 바이너리 프레임 | USB-UART 115200 bps |
 
 ---
 
-## 2. 8 프로세스 파이프라인
+## 3. 프로세스 구조
 
-### 왜 하나의 프로세스가 아닌가
+### 3.1 프로세스와 책임
 
-Legacy 코드는 단일 Python 프로세스에 vision/audio/PTZ/laser/UI 를 모두 얹었다.
-여기에 세 가지 문제가 있었다.
+| 프로세스 | 받는 것 | 하는 일 | 내는 것 |
+|---|---|---|---|
+| `bd-capture` | 카메라 프레임 (OpenCV `VideoCapture`) | 프레임을 공유 메모리 링에 쓰고 슬롯 참조를 gRPC 로 보낸다. 돌아온 박스를 ZeroMQ 로 다시 발행한다. 2 프레임마다 중앙 1/3 영역의 Laplacian 분산을 낸다 | `frame.ready`, `capture.focus`, `inference.raw` |
+| `bd-inference` | `FrameMsg` (gRPC) | 슬롯의 프레임을 복사해 letterbox, TensorRT 실행, NMS, 원본 좌표 복원 | `DetectionMsg` (gRPC) |
+| `bd-perception` | `inference.raw` | 클래스 번호를 도메인·종으로 매핑, IoU greedy 트래커, 위협 점수, hysteresis 를 둔 표적 선정 | `perception.detection`, `perception.target`, `perception.track_lost` |
+| `bd-control` | `perception.target`, `control.command.manual`, `capture.focus` | 추적 정책(EMA, deadzone)으로 팬·틸트 속도와 레이저를 정한다. contrast AF, 1 초 주기 보드 상태 폴링 | 제어보드 명령, `control.command`, KV `mcu.status`·`af.status` |
+| `bd-audio` | 마이크 16 kHz, 1 초 청크 | YAMNet 임베딩 + head 분류, threshold 0.5, 클래스별 debounce 1 초 | `audio.event` |
+| `bd-recorder` | `perception.detection`, `perception.track_lost`, `control.command`, `audio.event`, `frame.ready` | SQLite 적재, 이벤트 클립과 연속 녹화, 보존 스윕, 방제 뒤 트랙 소멸 판정 | SQLite 행, mp4 |
+| `bd-api` | `perception.detection`, `perception.target`, `control.command`, `audio.event`, `frame.ready`, `system.heartbeat` | REST·WebSocket·MJPEG, 천적음 재생(AudioBridge), 서비스 감시, 런타임 설정 쓰기 | `control.command.manual`, `audio.event` (재생 기록), HTTP 8080 |
+| 제어보드 펌웨어 | hwlink 프레임 | 스텝모터 2 축, 레이저 PWM, RS-485 중계, watchdog | ACK, STATUS |
 
-1. CUDA 컨텍스트 하나에 tracker + UI 웹서버 + PTZ 시리얼이 붙어 있었다. PTZ 시리얼이
-   한 번 hang 하면 CUDA free 가 지연되고 그 다음 프레임이 밀렸다.
-2. 부분 재시작이 불가능했다. 오디오 백엔드만 교체하려 해도 전체를 내려야 했다.
-3. 의존성이 충돌했다. tflite-runtime 은 `numpy<2` 를 강제하고, ultralytics 최신은
-   `numpy>=2` 를 요구한다. 한 venv 에 공존할 수 없다.
+### 3.2 분할 규칙
 
-지금은 8 개 프로세스로 나뉜다. 컨테이너 일곱 개와 보드 펌웨어 하나다.
+1. **장치마다 owner 는 하나다.** 카메라는 capture, GPU 는 inference, 제어보드 시리얼은
+   control 이 연다. api 는 시리얼을 열지 않고 수동 조작을 `control.command.manual` 로
+   위임한다. control 은 자동 추적과 수동 명령을 한 루프에서 차례로 처리한다. 보드로 가는
+   명령은 링크 객체의 lock 안에서 송신과 응답 수신이 한 단위로 처리되어, PING 스레드와
+   제어 루프의 프레임이 섞이지 않는다.
+2. **화소를 읽는 프로세스와 판단하는 프로세스를 나눈다.** perception 은 박스 좌표만으로
+   추적과 표적 선정을 한다. 공유 메모리에 붙지 않는다.
+3. **추론은 gRPC 서비스 하나로만 노출한다.** 백엔드(`dummy`, `ultralytics`, `trt`)는 실행
+   인자로 고른다. 결과는 capture 가 `inference.raw` 로 다시 발행하므로, 추론 서버의 위치나
+   백엔드가 바뀌어도 ZeroMQ 쪽 배선은 그대로다.
+4. **프로세스 사이에는 함수 호출도 공유 객체도 없다.** 계약은 네 패키지에 모여 있다:
+   `bd_messages`(이벤트), `inference.proto`(RPC), `bd_shmframe`(프레임), `bd_storage`(DB).
+5. **상태는 버스가 아니라 DB 에 둔다.** pub/sub 은 유실을 허용하는 통지 채널이다. 운영
+   모드와 튜닝 값은 SQLite KV 에 두고 읽는 쪽이 주기적으로 조회한다(6.3 절).
+6. **의존성은 이미지 단위로 격리한다.** TensorRT·CUDA 는 추론 이미지에만 있다.
 
-```
-bd-capture     V4L2 → SHM ring → gRPC → 결과 PUB
-bd-inference   gRPC 서버 (TRT / dummy / ultralytics 선택)
-bd-perception  트래킹 + policy + target 선택
-bd-recorder    이벤트 → SQLite + mp4 클립
-bd-api         FastAPI (REST + WS) + AudioBridge + heartbeat monitor
-bd-audio       마이크 → YAMNet+head → SoundEvent (선택)
-bd-control     Pelco-D PTZ + Arduino Mega 레이저 (선택)
-bd-*-firmware  Arduino Mega (자율 watchdog 포함, 별도 MCU)
-```
+### 3.3 장애 격리와 fail-safe
 
-v1.1: 마지막 두 줄의 MCU 는 ESP32-S3 제어보드다. 프로세스 구성은 그대로다.
+안전 동작은 한 계층에 의존하지 않는다. 호스트 프로세스와 펌웨어가 각자 타이머를 가진다.
 
-Core 5 개는 필수이고, `audio` 와 `control` 은 compose profile 로 고르는 선택 사항이다.
-
-### 격리 편익
-
-- CUDA 는 bd-inference 만 쓴다. 모델을 리로드하거나 교체해도 다른 서비스에 영향이 없다.
-- TFLite 는 bd-audio 만 쓴다. `numpy<2` pin 이 다른 컨테이너로 새어 들어가지 않는다.
-- 재시작이 격리된다. `docker restart bd-audio` 로 오디오 백엔드만 교체한다.
-- 로그가 격리된다. 컨테이너별 json-file 30 MB × 3 이므로 서비스당 ≤ 90 MB 다
-  (24 h 무인 운영 실측).
-
-### 이미지 공유
-
-컨테이너들이 **같은 `birddetect:latest` 이미지**를 쓰고 entrypoint 만 다르다.
-compose 에서는 `command:` 만 다르다. 이미지를 1 회 빌드하면 서비스를 모두 덮는다.
-
-v1.1: 추론 서버만 TensorRT 런타임이 든 전용 이미지를 쓴다. 나머지 여섯은 그대로
-한 이미지다.
+| 계층 | 조건 | 동작 |
+|---|---|---|
+| `bd-control` | 자동 추적 중 `perception.target` 이 1.0 초 끊김 | 안전 상태를 적용하고 `SAFE_STATE` 를 기록한다 ([`control.md`](./control.md)) |
+| `bd-control` → 보드 | 레이저 on 유지 중 | 1 초마다 on 을 다시 보낸다 (keepalive) |
+| 제어보드 | 레이저 keepalive 가 2 초 끊김 | 펌웨어가 레이저를 끈다 |
+| 제어보드 | PTZ 이동 명령이 20 초 동안 갱신되지 않음 | 펌웨어가 정지 프레임을 보낸다 (dead-man) |
+| 제어보드 | 호스트 명령이 30 초 끊김 (유휴 때 PING 은 5 초 주기) | 펌웨어 watchdog 이 모든 출력을 멈춘다 |
+| `bd-control` | 보드 전송 유실 5 회 연속 (1 초 주기 폴링) | 종료 코드 3 으로 끝난다. Docker 재시작 정책이 새 장치 노드로 다시 올린다 |
 
 ---
 
-## 3. ZMQ 토폴로지
+## 4. 데이터 평면
 
-TCP 만 쓴다. 컨테이너끼리는 Docker 네트워크의 서비스 이름으로 붙는다. 전부 pub/sub 이다. 요청-응답이 필요한 것은 gRPC 로 분리했는데,
-capture 와 inference 사이뿐이다.
+### 4.1 세 가지 전송
+
+| 평면 | 싣는 것 | 전송 | 전달 성질 | 고른 근거 |
+|---|---|---|---|---|
+| 공유 메모리 링 | BGR 화소 (프레임당 2.76 MB) | `/dev/shm` 고정 슬롯 8 개, writer 1 · reader 3 | 최근 8 장을 보관한다. 참조는 1.6 초 동안 유효하다 | 초당 약 14 MB 의 화소를 소켓으로 직렬화하지 않는다. reader 는 필요한 프레임만 읽는다 |
+| ZeroMQ pub/sub | 이벤트 (탐지, 표적, 명령 기록, 음향, heartbeat) | TCP, multipart 2 프레임, msgpack | at-most-once. 구독자가 느려도 발행자는 막히지 않는다 | fan-out 이 기본 형태이고, 최신 값이 지난 값보다 중요하다 |
+| gRPC | 프레임 참조 → 박스 | HTTP/2 양방향 스트림 | 순서 보장. 응답이 요청의 `seq` 를 돌려준다 | 요청-응답 관계다. `FrameMsg` 가 슬롯 참조와 inline payload 를 모두 실을 수 있어 추론 서버를 다른 장비에 두는 구성도 같은 서비스 정의를 쓴다 |
+
+control 과 제어보드 사이의 USB 시리얼(hwlink) 규약은 [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md) 에 있다.
+
+### 4.2 토폴로지
 
 ```mermaid
-flowchart TD
-    CAP["capture"]
-    INF["inference<br/>TRT"]
-    PER["perception"]
-    CTL["control<br/>PTZ + laser"]
-    REC["recorder"]
-    API["api<br/>WS/UI, AudioBridge"]
-    AUD["audio"]
-    STORE["SQLite + mp4"]
-    SVC["모든 서비스"]
-
-    CAP <-->|"gRPC bidi stream"| INF
-    CAP -->|"inference.raw"| PER
-    CAP -->|"capture.focus<br/>선명도, 오토포커스용"| CTL
-    CAP -->|"frame.ready<br/>SHM zero-copy 시그널"| REC
-    CAP -->|"frame.ready<br/>SHM zero-copy 시그널"| API
-    PER -->|"perception.detection"| REC
-    PER -->|"perception.detection"| API
+flowchart LR
+    CAM["USB 카메라"] --> CAP["bd-capture"]
+    MIC["USB 마이크"] --> AUD["bd-audio"]
+    CAP -->|"쓰기"| SHM[("공유 메모리 링<br/>8 슬롯")]
+    SHM -.->|"읽기"| INF["bd-inference<br/>TensorRT"]
+    SHM -.->|"읽기"| REC["bd-recorder"]
+    SHM -.->|"읽기"| API["bd-api"]
+    CAP <-->|"gRPC 50051<br/>DetectStream"| INF
+    CAP -->|"inference.raw"| PER["bd-perception"]
+    CAP -->|"frame.ready"| REC
+    CAP -->|"frame.ready"| API
+    CAP -->|"capture.focus"| CTL["bd-control"]
+    PER -->|"perception.detection<br/>perception.track_lost"| REC
+    PER -->|"perception.detection<br/>perception.target"| API
     PER -->|"perception.target"| CTL
-    CTL -->|"control.command<br/>명령 로그"| REC
-    CTL -->|"control.command<br/>UI 명령 이력"| API
-    AUD -->|"audio.event<br/>AudioBridge 가 종별 천적음 재생"| API
-    AUD -->|"audio.event<br/>SoundEvent DB"| REC
-    API -->|"control.command.manual<br/>운영자 수동 PTZ"| CTL
-    API -->|"audio.event(predator_sound)<br/>능동 재생 로그"| REC
-    SVC -->|"system.heartbeat<br/>HeartbeatMonitor"| API
-    REC --> STORE
+    CTL -->|"control.command"| REC
+    CTL -->|"control.command"| API
+    API -->|"control.command.manual"| CTL
+    AUD -->|"audio.event"| REC
+    AUD -->|"audio.event"| API
+    API -->|"audio.event<br/>천적음 재생 기록"| REC
+    CTL <-->|"USB 시리얼<br/>hwlink"| MCU["제어보드<br/>ESP32-S3"]
+    REC --> DB[("SQLite WAL<br/>mp4")]
+    API --> SPK["스피커"]
+    API -->|"HTTP 8080"| UI["대시보드"]
 ```
 
-화살표 라벨의 첫 줄은 토픽 이름이고, 둘째 줄은 그 메시지에 대한 설명이다. capture 와
-inference 사이만 토픽이 아니라 gRPC 스트림이다. 추론 결과는 capture 가 받아서
-`inference.raw` 로 다시 낸다. 토픽별 필드는 [`messages.md`](./messages.md) 에 있다.
+실선은 메시지, 점선은 공유 메모리 읽기다. 그림에 없는 흐름이 둘 있다. 모든 컨테이너가
+`system.heartbeat` 를 api 로 보내고(7 절), api·perception·control·recorder 가 같은 SQLite
+파일을 연다(6 절).
 
-### 포트 규약
+프레임 하나의 경로는 capture → inference → capture → perception → control → 제어보드다.
+recorder 와 api 는 `frame.ready` 로 같은 슬롯을 읽고, `perception.detection` 을 `seq` 로
+프레임에 맞춘다. capture 는 박스가 없는 프레임도 `inference.raw` 로 내보낸다. 트래커가
+프레임마다 한 걸음씩 나아가야 미검출 횟수를 셀 수 있기 때문이다. 메시지 순서는
+[`messages.md`](./messages.md) 7 절의 그림에 있다.
 
-| 포트 | 발행자 | 토픽 |
+### 4.3 포트
+
+발행하는 쪽이 bind 하고 구독하는 쪽이 Docker 네트워크의 서비스 이름으로 connect 한다.
+호스트로 여는 포트는 8080 하나다.
+
+| 포트 | bind | 실리는 것 | connect |
+|---|---|---|---|
+| 5556 | capture | `inference.raw` | perception |
+| 5557 | perception | `perception.detection`, `perception.target`, `perception.track_lost` | control, recorder, api |
+| 5558 | control | `control.command` | recorder, api |
+| 5559 | capture | `frame.ready`, `capture.focus` | recorder, api, control |
+| 5560 | audio | `audio.event` (마이크 분류) | recorder, api |
+| 5561 | api | `control.command.manual` | control |
+| 5562 | api | `audio.event` (천적음 재생 기록) | recorder |
+| 5570 | 컨테이너마다 | `system.heartbeat` | api |
+| 50051 | inference | gRPC `Inference` 서비스 | capture |
+| 8080 | api | HTTP, WebSocket, MJPEG | 브라우저 |
+
+---
+
+## 5. 배포 단위
+
+### 5.1 이미지
+
+| 이미지 | 쓰는 컨테이너 | 내용 |
 |---|---|---|
-| 5556 | capture | `inference.raw` (백엔드 결과) |
-| 5557 | perception | `perception.detection`, `perception.target`, `perception.track_lost` |
-| 5558 | control | `control.command` (실 실행 로그) |
-| 5559 | capture | `frame.ready` (SHM 슬롯 메타), `capture.focus` (선명도) |
-| 5560 | audio | `audio.event` |
-| 5561 | api | `control.command.manual` (수동 PTZ) |
-| 5562 | api | `audio.event` (능동 재생 echo) |
-| 5570 | 모든 서비스 | `system.heartbeat` |
-| 50051 | inference | gRPC (capture 만 client) |
+| `birddetect:latest` | capture, perception, control, audio, recorder, api | slim Python 3.10 + uv workspace 전체. 컨테이너는 `command` 만 다르다 |
+| `birddetect-inference:latest` | inference | L4T JetPack 기반. TensorRT 와 CUDA 를 쓰고 NVIDIA container runtime 으로 실행한다 |
 
-### 왜 gRPC 를 vision 에만 썼는가
+공용 이미지의 레이어 순서는 의존성 선언 → 외부 의존성 설치 → 소스 복사 → workspace 멤버
+설치다. 코드만 바뀐 빌드는 마지막 두 레이어만 다시 만들고 약 17 초에 끝난다. TensorRT
+엔진 파일은 이미지에 넣지 않고 호스트 볼륨(`/var/lib/birddetect/models`)에서 읽는다.
 
-`capture → inference` 는 실제 요청-응답이다. 프레임 1 개에 박스 N 개가 돌아온다.
-대량 바이트 (SHM 참조) 이동에는 멀티플렉스 스트림이 필요하다. 반면 나머지 pub/sub
-관계는 순수한 fan-out 이라 ZMQ 가 더 가볍다.
+### 5.2 컨테이너
 
----
+| 컨테이너 | profile | `ipc: host` | 장치·볼륨 | 기동 순서 |
+|---|---|---|---|---|
+| `bd-inference` | core | 예 | 모델 디렉터리 (읽기 전용) | 가장 먼저. TCP 50051 healthcheck (10 초 간격) |
+| `bd-capture` | core | 예 | `/dev/video0` | inference 가 healthy 가 된 뒤 |
+| `bd-perception` | core | 아니오 | `/data` | capture 뒤 |
+| `bd-recorder` | core | 예 | `/data` | perception 뒤 |
+| `bd-api` | core | 예 | `/data`, `/dev/snd`, ALSA 설정, 호스트 DBus 소켓 | recorder 뒤. 호스트 포트 8080 |
+| `bd-audio` | audio | 예 | `/dev/snd`, 모델 디렉터리, ALSA 설정 | 독립 |
+| `bd-control` | control | 예 | `/data`, 제어보드 시리얼 | perception 뒤 |
 
-## 4. 각 서비스 책임
+모든 컨테이너의 공통 설정은 `restart: unless-stopped`, `init: true`, json-file 로그
+10 MB × 3, `BD_HEARTBEAT_PUB=tcp://*:5570` 이다. `ipc: host` 는 두 가지를 위해 켠다.
+capture 가 만든 공유 메모리 링에 다른 컨테이너가 붙는 것, 그리고 audio 와 api 가 ALSA
+dsnoop 으로 같은 마이크를 함께 읽는 것이다. `audio` 와 `control` 은 장치가 연결된
+노드에서만 켜는 profile 이다.
+compose 의 기본값은 합성 프레임 소스와 빈 결과를 내는 dummy 추론이다. 카메라 소스와
+해상도, 추론 이미지·런타임·백엔드, 음향·제어 인자, 영상 보존 한도(7 일 / 80 GB)는 노드의
+환경 파일 `/etc/birddetect.env` 가 덮어쓴다. 인증에 쓰는 값도 환경 파일에만 둔다.
 
-### bd-capture
+### 5.3 systemd 와 Docker 의 역할
 
-- 프레임 소스는 V4L2 (`/dev/video0`) 또는 합성 프레임이다.
-- 프레임을 `/dev/shm` 링버퍼에 쓴다. 기본 8 슬롯이고 이름은 `bdcap_main` 이다.
-- `FrameReadyEvent` 를 발행한다. SHM name/offset/size 메타만 싣고, 실제 픽셀 데이터는
-  zero-copy 다.
-- gRPC bidi 로 inference 에 프레임을 전달하고, 박스 결과를 다시 `inference.raw` 로
-  발행한다.
-- SIGTERM 을 받으면 SHM 파일을 정리한다. 2 차 안전망으로 systemd `ExecStopPost` 가
-  강제로 rm 한다.
-
-### bd-inference
-
-- gRPC 서버이고 worker pool 을 둔다 (기본 4).
-- 백엔드는 3 종이다: `dummy` (빈 결과), `ultralytics` (Python), `trt` (TensorRT 엔진).
-- 백엔드는 `BD_INFERENCE_EXTRA_ARGS` 환경변수로 바꾼다. 컨테이너를 다시 빌드할 필요가
-  없다.
-- 5+ class YOLO TRT 엔진은 FP32 를 강제한다. 자세한 이유는 `perception.md` 에 있다.
-
-### bd-perception
-
-- `inference.raw` 를 구독해 IoU greedy tracker 와 policy 를 거친 뒤
-  `perception.detection`/`.target` 을 발행한다.
-- 트랙의 수명 주기를 관리한다. `max_missing_frames` 를 넘으면 `track_lost` 를 발행한다.
-- 실행 중에 튜닝할 수 있다. `perc.min_confidence`/`min_threat`/`min_lifetime`/`switch_margin` 을
-  매 프레임 SQLite KV 에서 읽어 슬라이더 UI 의 값을 즉시 반영한다.
-
-### bd-recorder
-
-- 여러 토픽을 구독한다 (`perception.*`, `control.command`, `audio.event`, `frame.ready`).
-- 이벤트를 SQLite 에 적재한다 (WAL, `/data/db/main.sqlite`).
-- 프레임 링버퍼를 유지한다 (SHM attach). target 이 생기면 pre/post-roll mp4 를 저장한다.
-- `runtime_state.recorder.clips_enabled` KV 토글로 실제 mp4 저장을 켜고 끈다
-  (UI 재시작 없이).
-- `track_lost` 를 소비해 최근 명령의 `chase_outcome` 을 `success`/`still_present` 로
-  표시한다.
-- v1.1: 이벤트 클립과 별개로 연속 녹화(5 분 세그먼트)를 한다. 인코더는 ffmpeg
-  libx264 서브프로세스, 보존은 7 일 / 80 GB 롤링이다. 공유 메모리는 이름을 캐시하지
-  않고 프레임마다 attach 한다 (capture 재시작 뒤 정지 화면을 녹화하던 회귀).
-  상세는 [`recorder.md`](./recorder.md).
-
-### bd-api
-
-- FastAPI 다. lifespan 안에서 HeartbeatMonitor, WSBridge, AudioBridge 를 시작한다.
-- MJPEG 라이브 뷰, WebSocket 이벤트 스트림, REST (녹화/튜닝/오디오 정책/wifi) 를 제공한다.
-- **PTZ 는 단일 owner 원칙**을 따른다. bd-api 는 시리얼을 열지 않는다. 운영자의 수동
-  명령은 `control.command.manual` 로 발행하고, owner 는 bd-control 이다.
-- `/dev/snd` 를 마운트하고 `asound.conf` 를 bind 한다. dsnoop 으로 bd-audio 와 마이크를
-  공유해서 읽는다.
-- v1.1: 원격 시연용 동기화 스트림 `/stream/sync.mjpeg` 를 추가했다. 프레임을 고정 시간
-  붙들었다가 같은 순번의 탐지 결과와 한 파트로 묶어 보낸다. 영상과 박스가 다른 경로로
-  도착해 어긋나던 문제를 없앤다.
-- v1.1: 보드 상태·AF 상태·방제 반응 시간·통합 시험 패널을 추가했다. 모두 KV 또는 DB 를
-  읽기만 한다. 시리얼을 여는 프로세스는 늘지 않았다.
-
-### bd-audio
-
-- USB 마이크 입력이 `SoundDeviceSource` (PortAudio), `YAMNetOnnxClassifier`,
-  `AudioPipeline` 을 차례로 거친다.
-- 결과를 `SoundEvent` 로 발행한다. 발행 시점은 threshold 를 통과했을 때와 5 초마다의
-  debug probe 다.
-- ALSA default 를 `hw:0,0` 로 고정하는 `asound.conf` 를 bind mount 해야 안정적으로
-  동작한다.
-  - v1.1: 카드 번호가 아니라 이름으로 지정한다. USB 장치를 꽂는 순서에 따라
-    번호가 밀려 다른 장치를 여는 회귀가 있었다.
-- 상세는 `audio.md` 에 있다.
-
-### bd-control
-
-- `perception.target` 을 구독해 PTZ 로 자동 추적한다 (Pelco-D over RS-485).
-- bd-api 가 보낸 `control.command.manual` 을 구독해 PTZ 를 수동으로 움직인다. 같은
-  시리얼을 쓴다.
-- Arduino Mega USB-CDC 로 레이저 릴레이 (blink 모드) 와 스텝모터를 제어한다.
-- 자동/수동 중재는 KV `ptz_auto_mode` 를 조회해 정한다 (5 s TTL 캐시).
-- v1.1: PTZ writer 가 시리얼 직결에서 hwlink `PTZ_RAW` 로 바뀌었다 (보드가 RS-485 로
-  중계). contrast AF 루프와 1 초 주기 보드 상태 폴링(`mcu.status` KV)이 추가됐다.
-  전송 유실이 5 회 연속되면 스스로 종료해 컨테이너 재시작 정책에 복구를 맡긴다.
-
-### Arduino Mega firmware
-
-- Jetson keepalive 를 2 s 안에 받지 못하면 **자율 watchdog** 이 레이저를 강제로
-  OFF 한다. 호스트가 hang 했을 때 레이저가 방치되던 회귀에 대한 조치다. 호스트는
-  1 s 마다 다시 보내 안전 마진을 둔다.
-- 부팅 즉시 레이저 pin 을 OFF 한다. 전원이 인가되는 순간의 GPIO float 을 막기 위해서다.
-- v1.1: ESP32-S3 제어보드 펌웨어로 교체했다. 위 두 규칙은 그대로 옮겼고, PTZ 중계와
-  PTZ dead-man(이동 뒤 20 초 무명령이면 보드가 정지 프레임 전송)이 더해졌다.
-  상세는 [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md).
-
----
-
-## 5. Docker + systemd 조합
-
-### 각각의 역할
-
-- Docker Compose (`compose.jetson.yaml`) 는 컨테이너 정의, 볼륨, 장치 마운트,
-  restart policy (`unless-stopped`), 프로파일을 맡는다.
-- systemd (`birddetect.service`) 는 부팅 시 `docker compose up`, 종료 시 `down`,
-  SHM leak 청소, 키오스크 브라우저 재시작 트리거를 맡는다.
-
-두 역할은 겹치지 않는다. systemd 는 **"스택 켜짐/꺼짐"** 만 맡고, 개별 컨테이너
-재시작은 Docker 가 맡는다.
-
-### 왜 systemd 를 안 없앴는가
-
-Docker daemon 이 부팅 때 자동으로 시작하므로, compose 만 있어도 재시작 정책으로
-컨테이너는 올라온다. 그런데 다음은 compose 만으로 되지 않는다.
-
-- EnvironmentFile (`/etc/birddetect.env`) 을 읽어 들이는 훅이 필요하다. 카메라/마이크
-  활성화, TRT 백엔드 스위치 같은 하드웨어 종속 설정은 노드마다 다르다.
-- `ExecStopPost` 에서 SHM 을 청소한다. capture 가 grpc cancel 을 받지 못하고 죽으면
-  `/dev/shm/bdcap_main` 이 leak 된다. 컨테이너 root 가 만든 파일이라 Docker restart
-  로는 청소하지 못한다.
-- 키오스크를 pkill 한다. firefox --kiosk 를 종료해, 자가복구 루프가 새 코드로
-  재기동하게 한다.
-
-즉 systemd 는 "compose up/down 이 처리하지 못하는 호스트 수준 훅" 만 맡는다.
-
-### Compose 프로파일
-
-```
---profile core                → capture inference perception recorder api
---profile core --profile audio  → + bd-audio
---profile core --profile control → + bd-control
-```
-
-audio 와 control 은 opt-in 이다. 하드웨어 (USB 마이크, Arduino, PTZ) 가 준비되지 않은
-환경에서 자동으로 실패하지 않게 하기 위해서다.
-
-### 재시작 정책
-
-- 개별 컨테이너: `restart: unless-stopped` (Docker daemon)
-- 전체 스택: `sudo systemctl restart birddetect`
-- **`docker compose` 를 직접 호출하면 `EnvironmentFile` 이 읽히지 않아** dummy/PTZ 가
-  비활성화되는 회귀가 난다. 항상 systemctl 을 쓴다.
-
----
-
-## 6. Storage 계층
-
-### SQLite WAL
-
-`/data/db/main.sqlite` 단일 파일이다. WAL 모드라 쓰는 쪽(주로 recorder)과 읽는 쪽
-(api, perception 튜닝, audio bridge)이 서로를 막지 않는다.
-
-WAL 을 고른 이유는 다음과 같다.
-
-- Zero-config replication 은 없다. 단일 노드라 필요 없다.
-- 파일이 하나다. SD 카드 백업/이전이 `cp` 한 줄이다.
-- KOLAS 감사 시나리오에 맞는다. 감사관에게 파일 하나를 넘겨주면 끝난다.
-
-### 스키마 진화 (v1.0 까지 8 마이그레이션, v1.1 에서 11)
-
-| ver | 추가 |
+| 주체 | 맡는 것 |
 |---|---|
-| v1 | `sessions`, `detections`, `control_commands`, `sound_events`, `clips` |
-| v2 | `detections.species` 컬럼 (5+ class 모델 지원) |
-| v3 | `clips.control_command_id` FK (방제 시점 영상 첨부) |
-| v4 | `species_active` KV (종별 방제 토글) |
-| v5 | `fusion_matches`, `non_event_observations` (audio+vision 융합, hard negative) |
-| v6 | `clips.feedback` (운영자 정탐/오탐 태깅 — 재학습 입력) |
-| v7 | `runtime_state` KV (PTZ 자동 모드, 클립 저장, 슬라이더 값 등 범용) |
-| v8 | `control_commands.chase_outcome`/`track_id` (방제 → track_lost 매칭) |
-| v9 | `clips.file_path` 인덱스 (보존 스윕의 행별 삭제가 recorder 를 막던 문제) |
-| v10 | `sound_events.trigger_source`/`trigger_track_id` (천적음이 무엇에 반응해 나갔는지) |
-| v11 | `sound_events.species` (음향 종 분류 집계) |
+| systemd `birddetect.service` | 스택 전체의 on/off. 부팅 때 `docker compose up -d`, 정지 때 `down`. `Type=oneshot`, `RemainAfterExit=yes`, `docker.service` 뒤에 뜬다 |
+| systemd `EnvironmentFile` | 환경 파일을 compose 의 변수 치환으로 넘긴다 |
+| systemd `ExecStopPost` | 남은 공유 메모리 파일을 지운다 |
+| Docker | 컨테이너별 재시작, 로그 회전, 장치와 볼륨, 기동 순서 |
+| udev | USB 오디오나 제어보드가 다시 연결되면 해당 컨테이너를 재시작한다. 컨테이너의 장치 허용 목록이 기동 시점에 고정되기 때문이다 |
 
-### runtime_state KV 패턴
-
-한 테이블에 (key, value, updated_ts_ns) 를 둔다. 값은 문자열이다. 파싱은 호출자가
-한다 (bool/float/JSON).
-
-이 패턴을 주로 쓰는 이유는 다음과 같다.
-
-- 새 UI 토글을 추가할 때 마이그레이션이 필요 없다. 새 key 를 쓰기만 하면 된다.
-- 서비스 간 latch 가 된다. bd-api 가 쓰고 bd-perception/bd-control/bd-audio 가 읽는다
-  (TTL 캐시).
-- 재시작을 넘어 지속된다. DB 파일이라 컨테이너를 재시작한 뒤에도 값이 유지된다.
-
-주요 key 는 다음과 같다.
-
-- `perc.min_confidence`, `perc.min_threat`, `perc.min_lifetime`, `perc.switch_margin`
-- `audio.capture_enabled`, `audio.playback_enabled`, `audio.harmful_response_enabled`
-- `audio.playback_cooldown_sec`
-- `recorder.clips_enabled`
-- `ptz_auto_mode`
-- v1.1: `laser.pwm`, `laser_auto_mode`, `mcu.status` (보드 상태), `af.status` (AF 진행)
-
-### 데이터 무결성
-
-- FK cascade 를 건다. session 을 삭제하면 하위 detection/command/sound/clip 이 모두
-  삭제된다.
-- `ontology_version` 을 `fusion_matches` 에 기록해 두었다. 라벨 체계가 바뀌어도 과거
-  매칭을 소급해 해석할 수 있다.
-- 운영자가 `clips.feedback` 으로 정탐/오탐을 태깅한다. `export_field_data.py` 가 이를
-  학습 디렉토리 구조로 자동으로 내보내고, 이것이 다음 라운드 학습의 입력이 된다.
+스택은 `systemctl restart birddetect` 로만 다시 올린다. 환경 파일이 이 경로에서만
+적용된다. 공유 메모리 정리는 세 겹이다. capture 는 종료 신호를 0.5 초 안에 처리해 링을
+unlink 하고, systemd 가 정지 뒤에 파일을 한 번 더 지우며, capture 는 기동할 때 같은 이름의
+남은 세그먼트를 지우고 새로 만든다. 절차는 [`operations.md`](./operations.md).
 
 ---
 
-## 7. Heartbeat 감시
+## 6. 저장과 런타임 설정
 
-### 발행측
+### 6.1 SQLite WAL
 
-모든 서비스 (`bd-capture`, `bd-inference`, `bd-perception`, `bd-recorder`, `bd-audio`,
-`bd-control`) 가 `BD_HEARTBEAT_PUB=tcp://*:5570` 로 `Heartbeat` 를 발행한다. 내용은
-서비스 이름, PID, `status` (`ok`/`degraded`/`stopping`), 그리고 해당하는 경우 fps 다.
+DB 는 `/data/db/main.sqlite` 한 파일이다. 호스트의 `/var/lib/birddetect` 를 볼륨으로
+붙인다. 연결을 열 때마다 아래 설정과 마이그레이션이 적용된다.
 
-### 구독측
+```python
+# packages/storage/src/bd_storage/db.py (발췌)
+conn = sqlite3.connect(str(p), isolation_level=None, check_same_thread=False)
+conn.row_factory = sqlite3.Row
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA synchronous=NORMAL")
+conn.execute("PRAGMA foreign_keys=ON")
+conn.execute("PRAGMA busy_timeout=5000")
+migrate(conn)
+```
 
-bd-api 의 `HeartbeatMonitor` 가 모든 heartbeat 를 구독해, 마지막 도착 시각을 서비스별로
-기록한다. timeout (기본 5 s) 을 넘기면 status 를 `stale` 로 표시한다.
+| 결정 | 근거 |
+|---|---|
+| WAL | 이벤트 행의 적재는 recorder 에 몰려 있고 나머지 프로세스의 쓰기는 KV 갱신 같은 단문이다. 읽기가 쓰기를 기다리지 않는다 |
+| `busy_timeout=5000` | 쓰기 경합은 오류가 아니라 최대 5 초의 대기가 된다 |
+| 단일 파일 | 노드가 하나다. 백업과 이관이 파일 복사다 |
+| 열 때마다 마이그레이션 | 어느 프로세스가 먼저 떠도 스키마가 맞는다. 컬럼 추가 단계는 존재 확인과 `INSERT OR IGNORE` 로 동시 기동에 안전하다 |
+| 시각은 ns 정수 | 모든 `*_ts_ns` 컬럼은 epoch 나노초(벽시계)다. 날짜 범위 조회와 지연 계산이 정수 비교다 ([`messages.md`](./messages.md) 3.2 절) |
 
-UI 는 `/api/system/status` 를 폴링해 각 서비스의 last-seen 과 fps 를 표시한다.
-컨테이너가 죽었을 때 (docker restart 중) UI 에 바로 드러난다.
+### 6.2 스키마
 
-### 왜 별도 supervisor 를 안 만들었는가
+| 테이블 | 한 행 | 주요 컬럼 | 인덱스 | 도입·확장 |
+|---|---|---|---|---|
+| `sessions` | recorder 기동 한 번 | `start_ts_ns`, `end_ts_ns`, `status`, `total_harmful`, `total_safe`, `notes` | PK | v1 |
+| `detections` | 프레임 안의 트랙 박스 하나 | `seq`, `ts_ns`, `track_id`, `class_name`, `stable_class`, `species`, `confidence`, `bbox_*`, `area`, `lifetime_frames` | (session, ts), (session, track), class, species | v1, v2 `species` |
+| `control_commands` | 액추에이터 명령 한 건 | `command_type`, `command_ts_ns`, `execution_ts_ns`, `response_time_ms`, `pwm_value`, `error`, `track_id`, `chase_outcome` | (session, command_ts), type, track, chase_outcome | v1, v8 `track_id`·`chase_*` |
+| `sound_events` | 음향 분류 또는 천적음 재생 한 건 | `ts_ns`, `class_name`, `confidence`, `species`, `trigger_source`, `trigger_track_id` | (session, ts), class | v1, v10 `trigger_*`, v11 `species` |
+| `clips` | mp4 파일 하나 | `trigger_type`, `detection_id`, `sound_event_id`, `control_command_id`, `file_path`, `start_ts_ns`, `end_ts_ns`, `size_bytes`, `tagged`, `feedback` | (session, start_ts), trigger, file_path, command, feedback | v1, v3 명령 FK, v6 `feedback`, v9 경로 인덱스 |
+| `species_active` | 종별 방제 on/off | `species` (PK), `active`, `updated_ts_ns` | PK | v4 |
+| `fusion_matches` | 영상·음향 결합 결과 | `species`, `domain`, `detection_id`, `sound_event_id`, `fused_conf`, `ontology_version` | (session, ts), species | v5 |
+| `non_event_observations` | hard negative 관측 | `modality`, `label`, `confidence`, `clip_path` | (session, ts), label | v5 |
+| `runtime_state` | 런타임 설정 한 항목 | `key` (PK), `value`, `updated_ts_ns` | PK | v7 |
 
-Docker 가 이미 프로세스 감시자다. heartbeat 는 "docker 관점에서는 running 이지만
-실제로는 hang" 인 상태를 잡아내는 상위 층 지표다. gRPC 데드락이나 PortAudio underrun
-폭주가 그 예다.
+- 스키마는 v11 이다. v2~v11 의 모든 단계는 컬럼·테이블·인덱스를 더하기만 한다. 이전
+  버전의 DB 파일은 열리는 순간 현재 스키마가 된다.
+- `sessions` 를 지우면 하위 행이 함께 지워진다(`ON DELETE CASCADE`). `clips` 가 가리키는
+  탐지·음향·명령은 `ON DELETE SET NULL` 이다.
+- `detections` 에는 모든 종의 박스가 들어간다. 종별 토글(`species_active`)은 기록을 막지
+  않는다. 클립 트리거(recorder)와 천적음 재생(api)이 이 표를 읽고, 등록되지 않은 종은 켜진
+  것으로 본다.
+- `control_commands.chase_outcome` 은 recorder 가 소급해 채운다. 방제 명령 뒤 10 초 안에
+  그 트랙의 `perception.track_lost` 가 오면 `success`, 아니면 `still_present` 다.
 
-실제 재시작은 하지 않고 UI 알림만 낸다. 자동 재시작을 붙이면 재시작이 폭주할 위험이
-있어 사람의 판단을 남겨 두었다. systemd kiosk unit 폭주 사고를 겪었기 때문에 신중하게
-정했다.
+### 6.3 런타임 설정 (KV)
+
+`runtime_state` 는 `(key, value, updated_ts_ns)` 한 테이블이다. 값은 문자열이고 해석은 읽는
+쪽이 한다. 쓰기는 `INSERT … ON CONFLICT(key) DO UPDATE` 한 문장이다. 없는 key 는 읽는 쪽의
+기본값으로 동작한다.
+
+| key | 쓰는 쪽 → 읽는 쪽 | 기본값 | 반영 시점 |
+|---|---|---|---|
+| `perc.min_confidence`, `perc.min_threat`, `perc.min_lifetime`, `perc.switch_margin` | api → perception | 0.0, 0.2, 3, 0.15 | 프레임마다 조회 |
+| `ctrl.pan_multiplier`, `ctrl.tilt_multiplier`, `ctrl.smoothing_alpha` | api → control | 0.15, 0.15, 0.3 | 표적 이벤트마다, 유휴 때는 100 ms 마다 |
+| `laser.pwm`, `laser.min_on_sec`, `laser_auto_mode`, `laser_manual_state` | api → control | (범위 0~255), 2.0, `auto`, `off` | 위와 같음 |
+| `ptz_auto_mode` | api → control | `manual` | 표적 이벤트마다 조회. 읽기에 실패하면 `manual` 로 본다 |
+| `audio.playback_enabled`, `audio.harmful_response_enabled`, `audio.playback_cooldown_sec` | api → api (AudioBridge) | 켜짐, 켜짐, 30 | 2 초 TTL 캐시 |
+| `recorder.clips_enabled` | api → recorder | 꺼짐 | 2 초 TTL 캐시 |
+| `recorder.continuous_until_ts_ns` | api → recorder | 없음 | 1 초 주기 조회 |
+| `mcu.status` (JSON) | control → api | — | 1 초마다 갱신 |
+| `af.status` (JSON) | control → api | — | AF 상태가 바뀔 때 |
+
+설정은 재시작 없이 위 주기로 반영되고, 값이 DB 파일에 있으므로 컨테이너가 다시 떠도 마지막
+설정으로 돈다. 새 설정은 새 key 이므로 마이그레이션이 필요 없다. 설정은 api 가 쓰고
+나머지가 읽으며, 상태 보고(`mcu.status`, `af.status`)는 반대 방향이다.
 
 ---
 
-## 8. 알려진 함정
+## 7. 서비스 감시
 
-- HDMI USB 동글을 audio + control 컨테이너 사이에서 재사용하지 않는다. `/dev/snd`
-  전체 마운트는 `ipc: host` 없이는 dsnoop 이 붙지 않는다.
-- Compose 를 직접 호출하면 회귀가 난다. `EnvironmentFile` 이 없어 dummy 백엔드로
-  fallback 한다. `systemctl restart birddetect` 만 쓴다.
-- 5+ class YOLO TRT 엔진은 FP32 여야 한다. FP16 에서는 sigmoid 가 saturate 하는 회귀가
-  있다 (`perception.md`).
-- onnxruntime 과 tflite-runtime 은 numpy pin 이 충돌한다. bd-audio 이미지에 `numpy<2` 를
-  명시한다.
-- v1.1: 컨테이너의 장치 허용 목록은 기동 시점에 고정된다. 뒤에 꽂힌 USB 오디오·
-  시리얼 장치는 재시작 전까지 못 연다. udev 규칙이 해당 컨테이너를 재시작한다.
-- v1.1: 지우는 주체는 하나여야 한다. 보존 정책을 새로 넣을 때 옛 타이머를 끄지 않으면
-  둘이 같은 파일을 지운다.
-- v1.1: Dockerfile 레이어 순서에 주의한다. 의존성 설치 뒤에 소스를 복사하게 바꿔,
-  코드만 바뀐 빌드가 393 초에서 17 초가 됐다.
+| 항목 | 값 |
+|---|---|
+| 발행 | 컨테이너마다 daemon 스레드가 자기 `tcp://*:5570` 에 `Heartbeat` 를 낸다 |
+| 주기 | 5 초 (`BD_HEARTBEAT_INTERVAL_SEC`) |
+| 내용 | `service`, `pid`, `status` (`ok` · `degraded` · `stopping`), `fps`, `seq` |
+| 종료 통지 | 정상 종료 때 `stopping` 을 한 번 더 낸다 |
+| 수집 | api 의 `HeartbeatMonitor` 가 여섯 endpoint 에 connect 한다. api 자신은 조회 시점에 스스로를 기록한다 |
+| stale 판정 | 마지막 수신 뒤 15 초 (주기의 3 배). 수신 시각은 api 자신의 단조 시계로 잰다 |
+| 조회 | `GET /api/services`. 서비스별 `status`, `stale`, `age_ms`, `pid`, `seq` |
+
+heartbeat 는 프로세스 생존과 네트워크 도달성을 나타낸다. 감시의 결과는 표시뿐이다.
+프로세스 종료에 대한 재시작은 Docker 의 재시작 정책이 맡는다. 재시작 주체를 하나로 두어
+두 감시자가 서로의 재시작을 유발하지 않게 한다.
 
 ---
 
-## 참고
+## 8. 실시간 예산과 확인된 동작
 
-- `apps/perception/src/bd_perception/pipeline.py` — 구독에서 tracker, policy, 발행까지의
-  실제 구현
-- `apps/api/src/bd_api/audio_bridge.py` — 이벤트 라우팅과 KV/species_active gate
-- `infra/jetson/compose.jetson.yaml` — 컨테이너 정의 (주석에 각 옵션의 근거)
-- `infra/jetson/systemd/birddetect.service` — 부팅 훅
-- `packages/messages/src/bd_messages/events.py` — 이벤트 스키마 (Pydantic v2)
-- `packages/storage/src/bd_storage/schema.py` — v1 부터 v11 까지의 마이그레이션
-- v1.1 문서: [`changes-v1.1.md`](./changes-v1.1.md) · [`recorder.md`](./recorder.md) ·
-  [`autofocus.md`](./autofocus.md) · [`evaluation.md`](./evaluation.md)
+### 8.1 프레임 간격 200 ms 의 배분
+
+| 단계 | 프로세스 | 시간 | 구분 |
+|---|---|---|---|
+| 프레임을 슬롯에 쓰고 참조 발행 | capture | ≤ 20 ms | 설계 예산 |
+| 복사, 전처리, TensorRT, NMS | inference | p50 67 ms, p95 82 ms | 실측 |
+| 트래커, 표적 선정, 발행 | perception | ≤ 5 ms | 설계 예산 |
+| 명령 송신 → 보드 ACK | control ↔ 제어보드 | 평균 1.87 ms | 실측 |
+
+추론 p95 82 ms 는 프레임 간격의 41 % 다. 프레임 N 의 응답이 프레임 N+1 보다 먼저 나가므로
+gRPC 스트림에 요청이 쌓이지 않는다. 공유 메모리 슬롯은 1.6 초 뒤에 덮어쓰이고, reader 가
+슬롯을 읽는 시점은 그 프레임 간격 안이다.
+
+### 8.2 탐지에서 방제까지
+
+| 구간 | 값 | 구성 |
+|---|---|---|
+| 첫 탐지 프레임 → 제어보드 응답 (레이저) | 평균 426 ms, 최대 598 ms | 트랙 확정 3 프레임 (간격 2 개 = 400 ms) + 한 프레임의 처리 + 명령 왕복 약 2 ms |
+| 2 초 이내 응답 | 유해조류 차시 8 / 8 | 기준 2 초 |
+| 울음 분류 이벤트 → 천적음 재생 시작 | 평균 14 ms, 최대 25 ms | api 안의 구독 → 판정 → 재생 |
+| 대시보드 동기 스트림의 고정 지연 | 450 ms | 프레임을 붙들어 같은 `seq` 의 탐지와 한 파트로 묶는다 |
+
+반응 시간은 DB 의 벽시계 세 값으로 계산한다. 그 트랙의 연속 탐지 구간에서 첫 행의
+`detections.ts_ns`, 명령의 `command_ts_ns`, 보드 응답의 `execution_ts_ns` 다. 대시보드와
+평가 도구가 같은 산출 함수를 쓴다 ([`evaluation.md`](./evaluation.md)).
+
+측정 조건: 추론 지연은 녹화 세그먼트를 입력 1280 엔진에 오프라인으로 넣어 같은 장치에서
+잰 값이다. 반응 시간과 명령 왕복은 2026-11-26 통합 시험의 기록이다
+([`results.md`](./results.md)). 설계 예산으로 적은 두 단계는 따로 재지 않았다.
+
+---
+
+## 9. 관련 문서
+
+- [`messages.md`](./messages.md) — 토픽, 이벤트 필드, 시계 규약, gRPC, 공유 메모리 링의 계약
+- [`hardware.md`](./hardware.md) · [`models.md`](./models.md) · [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md) — 부품 구성, 모델 사양, 제어보드 펌웨어
+- [`perception.md`](./perception.md) · [`control.md`](./control.md) · [`audio.md`](./audio.md) ·
+  [`recorder.md`](./recorder.md) · [`dashboard.md`](./dashboard.md) — 프로세스별 설계
+- [`operations.md`](./operations.md) · [`network.md`](./network.md) — 배포 절차와 네트워크
+- [`evaluation.md`](./evaluation.md) · [`results.md`](./results.md) · [`testing.md`](./testing.md) — 평가 도구, 시험 결과, 테스트

@@ -198,13 +198,13 @@
     <table>
       <thead><tr><th>장치</th><th>연결</th><th>비고</th></tr></thead>
       <tbody>
-        <tr><td>카메라</td><td>USB 3.0 → Jetson</td><td>줌·포커스 링은 스텝모터가 돌린다</td></tr>
-        <tr><td>마이크</td><td>USB → Jetson</td><td>16 kHz mono</td></tr>
+        <tr><td>카메라</td><td>USB (UVC) → Jetson</td><td>1280×720, 5 fps</td></tr>
+        <tr><td>마이크</td><td>USB 오디오 어댑터 → Jetson</td><td>GeneralPlus, 16 kHz mono</td></tr>
         <tr><td>스피커</td><td>USB 오디오 → 액티브 스피커</td><td>카드는 번호가 아니라 이름으로 연다</td></tr>
-        <tr><td>제어보드</td><td>USB 시리얼 → Jetson</td><td>ESP32-S3, 115200</td></tr>
-        <tr><td>줌·포커스 모터</td><td>제어보드</td><td>4 선 유니폴라 2 축, 끝단 스위치 4 개</td></tr>
-        <tr><td>레이저</td><td>제어보드 PWM</td><td>800 mW 녹색, 1 kHz, duty 0~255</td></tr>
-        <tr><td>짐벌</td><td>제어보드 RS-485</td><td>Pelco-D 9600, 보드가 프레임을 중계</td></tr>
+        <tr><td>제어보드</td><td>USB 시리얼 (CH343) → Jetson</td><td>ESP32-S3, 115200 bps</td></tr>
+        <tr><td>줌·포커스 모터</td><td>제어보드 → ULN2003</td><td>28BYJ-48 2 축, 끝단 스위치 4 개</td></tr>
+        <tr><td>레이저</td><td>제어보드 PWM</td><td>520 nm 녹색 800 mW, 1 kHz, duty 0~255</td></tr>
+        <tr><td>짐벌</td><td>제어보드 RS-485</td><td>PTS-308 팬·틸트, Pelco-D 9600 bps, 보드가 프레임을 중계</td></tr>
       </tbody>
     </table>
   </div>
@@ -240,7 +240,7 @@
 
 </main>
 <footer>
-  이 카드는 설명용 모형이다. 실제 판정에는 위협 점수, 종별 활성 정책, blink 모드 같은 요소가 더 있다.
+  이 카드는 설명용 모형이다. 실제 판정에는 위협 점수, 종별 활성 정책, 표적 전환 히스테리시스 같은 요소가 더 있다.
   자세한 내용은 저장소의 <code>docs/blog-post.md</code>(제작 기록), <code>docs/results.md</code>(시험 결과), <code>README.md</code>.
 </footer>
 

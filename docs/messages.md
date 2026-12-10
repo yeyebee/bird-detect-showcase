@@ -1,397 +1,350 @@
-# Messages — 프로세스 사이를 오가는 것
+# Messages — 프로세스 간 인터페이스 명세
 
-여덟 프로세스는 서로의 함수를 부르지 않는다. 주고받는 것은 네 가지다.
-ZeroMQ 이벤트, gRPC 프레임, 공유 메모리의 화소, 그리고 제어보드로 가는 시리얼 프레임.
-이 문서는 앞의 셋의 필드를 표로 적는다. 시리얼 프레임은
-[`firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md) 에 있다.
-
-- 원 저장소 대응: `packages/messages/src/bd_messages/{events,topics,codec}.py`,
-  `packages/proto/protos/inference.proto`, `packages/shmframe/src/bd_shmframe/ring.py`.
-- 누가 누구에게 붙는지는 [`architecture.md`](./architecture.md) 3 절에 그림으로 있다.
+> 프로세스가 주고받는 것의 계약을 적는다. ZeroMQ 이벤트의 토픽과 필드, 직렬화와 시계 규약,
+> gRPC 서비스, 공유 메모리 링, 브라우저로 가는 WebSocket 봉투다. 누가 누구에게 왜 붙는지는
+> [`architecture.md`](./architecture.md) 4 절, 제어보드 시리얼 프레임은
+> [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md) 에 있다.
 
 ---
 
-## 1. 공통 규칙
+## 1. 개요
+
+| 항목 | 값 |
+|---|---|
+| 범위 | ZeroMQ 이벤트 11 종, gRPC 서비스 1 개 (RPC 4 개), 공유 메모리 링 1 개, WebSocket 봉투 1 종 |
+| 이벤트 전송 | ZeroMQ PUB/SUB over TCP. multipart 2 프레임: 토픽, 본문 |
+| 본문 직렬화 | Pydantic v2 모델 → `model_dump(mode="python")` → msgpack |
+| 검증 | 모든 모델이 `extra="forbid"`, `frozen=True`. 수신할 때마다 `model_validate` |
+| 프레임 전달 | 공유 메모리 고정 슬롯 링. 메시지에는 `(이름, offset, size)` 참조만 싣는다 |
+| RPC | proto3 `birddetect.inference.v1.Inference`, 양방향 스트림 |
+| 시각 | `ts_ns` 나노초 정수. 프레임 계열 이벤트는 단조 시계, DB 와 명령 기록은 벽시계 (3.2 절) |
+| 결합 키 | 프레임 번호 `seq`. 프레임·추론·탐지·표적 이벤트가 같은 값을 가진다 |
+| 좌표 | 원본 프레임의 픽셀, float |
+
+---
+
+## 2. 구성 요소
+
+| 패키지 | 파일 | 정의하는 것 | 라이브러리 |
+|---|---|---|---|
+| `bd_messages` | `events.py` | 이벤트 11 종, `BBox`, `InferenceBox`, `CommandType` | Pydantic (≥ 2.0) |
+| `bd_messages` | `topics.py` | `Topic` enum 11 값 | — |
+| `bd_messages` | `codec.py` | `encode`, `decode`, 토픽 → 클래스 등록표 | msgpack (≥ 1.0), pyzmq (≥ 25) |
+| `bd_proto` | `inference.proto` | `Inference` 서비스, `FrameMsg`, `DetectionMsg` | grpcio (≥ 1.62), protobuf (≥ 4.25) |
+| `bd_shmframe` | `ring.py` | `FrameRing`, `FrameMeta` | `multiprocessing.shared_memory`, numpy |
+| `bd_api` | `ws_bridge.py`, `routes/stream.py` | WebSocket 봉투, MJPEG 파트 헤더 | FastAPI |
+
+---
+
+## 3. 공통 규칙
+
+### 3.1 전송과 직렬화
 
 | 규칙 | 내용 |
 |---|---|
-| 전송 단위 | ZeroMQ multipart 두 프레임. 첫 프레임이 토픽 문자열, 둘째가 본문 |
-| 본문 | Pydantic 모델을 `model_dump()` 한 dict 를 msgpack 으로 직렬화 |
-| 검증 | 모든 이벤트가 `extra="forbid"`, `frozen=True`. 모르는 필드가 오면 받는 쪽에서 검증 오류 |
-| 시각 | `ts_ns` — 나노초 정수. 어느 시계인지는 아래 "시계가 둘이다" 참조 |
-| 순서 | `seq` — 프레임 번호 또는 발행자 자체 번호 |
-| 좌표 | 원본 프레임의 픽셀, float. 입력 크기 변환(letterbox)은 추론 쪽에서 되돌려 놓는다 |
-| 토픽 이름 | 점으로 나눈 계층(`perception.target`). 구독은 접두사 매칭 |
+| 전송 단위 | multipart 2 프레임. 첫 프레임은 토픽 문자열(UTF-8), 둘째는 msgpack 본문 (`use_bin_type=True`) |
+| 토픽 → 타입 | 이벤트 클래스가 자기 토픽을 클래스 변수로 가진다. 수신 측은 등록표로 토픽에서 클래스를 찾는다 |
+| 검증 실패 | 모르는 필드, 범위 밖 값, 목록에 없는 Literal 은 `ValidationError`. 등록되지 않은 토픽은 `KeyError`. recorder 와 api 는 그 메시지를 기록하고 건너뛴다 |
+| 구독 | 토픽은 점으로 나눈 계층이고 SUB 는 접두사로 매칭한다. 구독자는 필요한 토픽만 `SUBSCRIBE` 한다 |
+| 전달 보장 | at-most-once. HWM 은 ZeroMQ 기본값이고 재전송은 없다. 늦게 붙은 구독자는 이전 메시지를 받지 않는다 |
+| 좌표 | 원본 프레임의 픽셀. letterbox 변환은 추론 서버가 되돌려 놓는다 |
+| `seq` | 프레임 계열(`FrameMsg`, `FrameReadyEvent`, `FocusScoreEvent`, `DetectionMsg`, `InferenceDetection`, `DetectionEvent`, `TargetEvent`)은 capture 가 1 부터 세는 프레임 번호를 이어받는다. `SoundEvent`, `CommandLog`, `Heartbeat` 는 발행자 자체 일련번호다 |
+| `track_id` | 트래커가 1 부터 붙이는 정수. perception 이 재시작하면 1 부터 다시 센다 |
+| `session_id` | 선택 필드. 비어 있으면 recorder 가 자신의 세션으로 적재한다 |
 
-```python
-# packages/messages/src/bd_messages/codec.py (발췌)
-def encode(event: BaseEvent) -> tuple[bytes, bytes]:
-    topic = event.topic.value.encode("utf-8")
-    payload = msgpack.packb(event.model_dump(mode="python"), use_bin_type=True)
-    return topic, payload
+### 3.2 시계 규약
 
+`ts_ns` 는 모두 나노초 정수다. 어느 시계인지는 값이 생기는 자리로 정해진다.
 
-def decode(topic_bytes: bytes, payload_bytes: bytes) -> BaseEvent:
-    topic = Topic(topic_bytes.decode("utf-8"))
-    cls = _REGISTRY[topic]                      # 토픽 → 이벤트 클래스
-    data = msgpack.unpackb(payload_bytes, raw=False)
-    return cls.model_validate(data)             # 스키마가 다르면 여기서 떨어진다
-```
-
-이벤트 클래스가 자기 토픽을 클래스 변수로 들고 있어서, 보내는 쪽은 토픽을 따로 적지
-않는다. 받는 쪽은 토픽으로 클래스를 찾아 검증까지 한 번에 한다.
-
-### 시계가 둘이다
-
-`ts_ns` 라는 이름은 하나인데 시계는 둘이다. 처음부터 그렇게 설계한 것이 아니라
-두 번 틀리고 나서 정리된 결과다.
-
-| 어디의 시각 | 시계 | 까닭 |
+| 값 | 시계 | 찍는 곳 |
 |---|---|---|
-| 프레임, 추론, 탐지, 표적 이벤트의 `ts_ns` | 단조 시계 (capture 가 프레임을 잡은 순간) | 간격과 지연을 재려고. 벽시계처럼 뒤로 가지 않는다 |
-| DB 에 들어가는 탐지·음향의 시각 | 벽시계 (recorder 가 받은 순간) | 보고서가 날짜 범위로 조회하므로 |
-| 명령 기록의 `command_ts_ns`, `execution_ts_ns` | 벽시계 (bd-control 이 찍는다) | 아래 두 번째 회귀 |
+| `FrameReadyEvent`·`FocusScoreEvent`·`FrameMsg` 의 `ts_ns` | 단조 (`time.monotonic_ns`) | capture. 프레임을 슬롯에 쓴 직후 |
+| `DetectionMsg.ts_ns` 와 그것을 이어받는 `InferenceDetection`·`DetectionEvent`·`TargetEvent`·`TrackLostEvent` 의 `ts_ns` | 단조 | inference. 추론이 끝난 시각. capture 와 perception 은 값을 그대로 넘긴다 |
+| bd-audio 가 내는 `SoundEvent.ts_ns` | 단조 | audio |
+| bd-api 가 내는 `SoundEvent.ts_ns` (천적음 재생 기록) | 벽시계 (`time.time_ns`) | api |
+| `CommandLog` 의 `command_ts_ns`, `execution_ts_ns`, `ts_ns` | 벽시계 | control. 장치 호출 직전과 직후 |
+| `PtzManualCommand.ts_ns`, `Heartbeat.ts_ns` | 벽시계 | 발행자 |
+| DB `detections.ts_ns`, `sound_events.ts_ns` | 벽시계 | recorder. 행을 넣는 시각 |
+| DB `control_commands.command_ts_ns`, `execution_ts_ns` | 벽시계 | control 이 찍은 값 그대로 |
 
-첫 번째는 2026-06 이다. 단조 시계 값을 그대로 DB 에 넣었더니, 날짜 범위로 조회하는
-일일 보고서가 항상 0 건이었다. recorder 가 넣는 순간의 벽시계로 바꿨다.
-
-두 번째는 2026-07 이다. 명령 시각도 같은 방식으로 recorder 가 덮어썼는데, 이벤트가
-밀려 있으면 밀린 만큼 명령 시각이 늦게 찍혔다. 명령 시각은 명령을 낸 프로세스가
-벽시계로 찍어 보내게 바꿨다.
-
-방제 반응 시간은 DB 의 세 시각으로 계산한다. 그 트랙이 처음 탐지된 시각, 명령을 낸
-시각, 보드가 답한 시각이다. [`evaluation.md`](./evaluation.md) 1.5 절 참조.
-
----
-
-## 2. 토픽 한눈에
-
-운영 구성(Jetson compose) 기준이다.
-
-| 토픽 | 이벤트 | 보내는 쪽 | 받는 쪽 |
-|---|---|---|---|
-| `frame.ready` | `FrameReadyEvent` | bd-capture `:5559` | bd-recorder, bd-api |
-| `capture.focus` | `FocusScoreEvent` | bd-capture `:5559` | bd-control (오토포커스) |
-| `inference.raw` | `InferenceDetection` | bd-capture `:5556` | bd-perception |
-| `perception.detection` | `DetectionEvent` | bd-perception `:5557` | bd-recorder, bd-api |
-| `perception.target` | `TargetEvent` | bd-perception `:5557` | bd-control, bd-api |
-| `perception.track_lost` | `TrackLostEvent` | bd-perception `:5557` | bd-recorder |
-| `audio.event` | `SoundEvent` | bd-audio `:5560`, bd-api `:5562` | bd-recorder, bd-api |
-| `control.command` | `CommandLog` | bd-control `:5558` | bd-recorder, bd-api |
-| `control.command.manual` | `PtzManualCommand` | bd-api `:5561` | bd-control |
-| `system.heartbeat` | `Heartbeat` | 서비스마다 `:5570` | bd-api |
-| `fusion.match` | `FusionMatch` | (bd-fusion) | — |
-
-몇 가지는 설명이 필요하다.
-
-- **추론 결과를 capture 가 내보낸다.** 추론 서버는 gRPC 로 capture 에게만 답하고,
-  capture 가 그 답을 `inference.raw` 로 다시 발행한다. 추론 서버를 다른 장비로 옮겨도
-  ZeroMQ 쪽 배선이 바뀌지 않게 하려는 것이다.
-- **`audio.event` 는 발행자가 둘이다.** 마이크 분류 결과는 bd-audio 가, 천적음을
-  재생했다는 사실은 bd-api 가 같은 스키마로 낸다. `class_name` 으로 구분한다.
-- **`control.command` 는 명령이 아니라 기록이다.** 실제 명령은 시리얼로 나가고,
-  이 토픽에는 "무엇을 언제 보냈고 응답까지 몇 ms 걸렸는지"가 나간다. 수동 조작은
-  반대 방향의 `control.command.manual` 로 들어온다. 시리얼 포트를 여는 프로세스는
-  bd-control 하나뿐이다.
-- **이름이 겹치는 두 토픽은 소켓이 다르다.** 접두사 매칭이라 `control.command` 를
-  구독하면 `control.command.manual` 도 같이 걸린다. 둘은 서로 다른 발행 소켓
-  (`:5558`, `:5561`)에서 나가므로 섞이지 않는다.
-- **`fusion.match` 는 스키마와 코드만 있다.** 영상과 음향을 시간 창으로 묶는
-  bd-fusion 은 운영 구성에 올리지 않았다.
+1. 단조 값은 간격과 순서에만 쓴다. 날짜로 해석하지 않고 DB 에 넣지 않는다.
+2. DB 의 시각은 전부 벽시계(epoch ns)다. 날짜 범위 조회와 반응 시간 계산이 이 값으로 된다.
+3. 명령의 시각은 명령을 낸 프로세스가 찍는다. recorder 는 `command_ts_ns` 가 epoch 범위
+   (2020-01-01 이후)이면 그대로 저장하고, 아니면 수신 시각으로 대체한다.
+4. 프로세스 사이에서 프레임과 이벤트를 맞출 때는 시각이 아니라 `seq` 를 쓴다.
+5. 수신 지연과 stale 판정은 수신 측이 자신의 단조 시계로 잰다.
 
 ---
 
-## 3. 이벤트 필드
+## 4. 토픽과 포트
 
-타입 표기는 Python 그대로다. `| None` 은 비어 있을 수 있다는 뜻이다.
+| 토픽 | 이벤트 | 발행 (bind) | 구독 | 발행 시점 |
+|---|---|---|---|---|
+| `frame.ready` | `FrameReadyEvent` | capture `:5559` | recorder, api | 프레임마다 |
+| `capture.focus` | `FocusScoreEvent` | capture `:5559` | control | 2 프레임마다 |
+| `inference.raw` | `InferenceDetection` | capture `:5556` | perception | 추론 응답마다. 박스가 없어도 낸다 |
+| `perception.detection` | `DetectionEvent` | perception `:5557` | recorder, api | 그 프레임에서 매칭된 트랙마다 1 건 |
+| `perception.target` | `TargetEvent` | perception `:5557` | control, api | 표적이 있는 프레임마다 1 건. 없으면 내지 않는다 |
+| `perception.track_lost` | `TrackLostEvent` | perception `:5557` | recorder | 미검출이 10 프레임을 넘어 트랙을 폐기할 때 |
+| `audio.event` | `SoundEvent` | audio `:5560` | recorder, api | threshold 를 넘은 분류(클래스별 debounce 1 초), 미달 청크는 5 초마다 probe |
+| `audio.event` | `SoundEvent` | api `:5562` | recorder | 천적음을 재생할 때 |
+| `control.command` | `CommandLog` | control `:5558` | recorder, api | 액추에이터 명령마다 |
+| `control.command.manual` | `PtzManualCommand` | api `:5561` | control | 대시보드 조작마다 |
+| `system.heartbeat` | `Heartbeat` | 컨테이너마다 `:5570` | api | 5 초마다 |
+| `fusion.match` | `FusionMatch` | — | — | 스키마만 정의. 운영 구성에 발행자가 없다 |
 
-### 3.1 `FrameReadyEvent` — 프레임이 공유 메모리에 올라왔다
+- `control.command` 는 명령이 아니라 기록이다. 명령은 시리얼로 나가고, 이 토픽에는 무엇을
+  언제 보냈고 응답까지 얼마나 걸렸는지가 실린다.
+- `audio.event` 는 발행자가 둘이다. 마이크 분류와 천적음 재생 기록이 같은 스키마를 쓰고
+  `class_name` 으로 구분된다.
+- `control.command` 구독은 접두사 매칭으로 `control.command.manual` 도 포함한다. 두 토픽은
+  서로 다른 발행 소켓(5558, 5561)에서 나가고, 구독자는 필요한 소켓에만 connect 한다.
 
-화소는 싣지 않는다. 어디에 있는지만 알린다.
+---
+
+## 5. 이벤트 필드
+
+타입 표기는 Python 이다. `| None` 은 생략할 수 있는 필드다. `seq`·`ts_ns`·`session_id` 는
+3 절의 규약을 따르며 제목 줄에 "공통"으로만 적는다. `BBox` 는 `x1, y1, x2, y2` (float) 다.
+
+### 5.1 `FrameReadyEvent` — 공통: `seq`, `ts_ns`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `seq` | int | 프레임 번호 |
-| `ts_ns` | int | 프레임을 잡은 시각 |
 | `shm_name` | str | 공유 메모리 이름 |
-| `shm_offset` | int ≥ 0 | 슬롯 시작 위치(바이트) |
-| `shm_size` | int > 0 | 프레임 크기(바이트) |
-| `width`, `height` | int > 0 | 프레임 크기(픽셀) |
-| `channels` | int 1~4 | 기본 3 (BGR) |
+| `shm_offset` | int ≥ 0 | 슬롯 시작 위치 (바이트) |
+| `shm_size` | int > 0 | 프레임 크기 (바이트). `height × width × channels` |
+| `width`, `height` | int > 0 | 프레임 크기 (픽셀) |
+| `channels` | int 1~4, 기본 3 | BGR |
 
-### 3.2 `InferenceDetection` — 모델이 낸 박스 그대로
+### 5.2 `InferenceDetection` — 공통: `seq`, `ts_ns`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `seq`, `ts_ns` | int | 대응하는 프레임의 번호와 시각 |
-| `frame_width`, `frame_height` | int > 0 | 좌표의 기준이 되는 프레임 크기 |
+| `frame_width`, `frame_height` | int > 0 | 박스 좌표의 기준이 되는 프레임 크기 |
 | `backend` | str | 추론 백엔드 이름 |
-| `model_version` | int | 모델 버전 |
-| `latency_us` | int ≥ 0 | 추론에 걸린 시간(마이크로초) |
-| `boxes` | list | 아래 `InferenceBox` 의 목록 |
+| `model_version` | int, 기본 0 | 모델 버전 |
+| `latency_us` | int ≥ 0 | 프레임 로드와 추론에 걸린 시간 (마이크로초) |
+| `boxes` | list[`InferenceBox`] | `bbox` (`BBox`), `cls` (int ≥ 0, 모델의 클래스 번호), `conf` (0~1) |
 
-`InferenceBox` 는 `bbox`(x1, y1, x2, y2), `cls`(모델의 클래스 번호), `conf`(0~1) 다.
-클래스 번호를 종 이름으로 바꾸는 일은 perception 이 한다.
-
-### 3.3 `DetectionEvent` — 트랙이 붙은 탐지 한 건
-
-박스 하나에 이벤트 하나다. recorder 가 이것을 그대로 DB 에 넣는다.
+### 5.3 `DetectionEvent` — 공통: `seq`, `ts_ns`, `session_id`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `seq`, `ts_ns` | int | 프레임 번호와 시각 |
-| `session_id` | int \| None | 운영 세션 |
-| `track_id` | int | 트래커가 붙인 번호 |
+| `track_id` | int | 트랙 번호 |
 | `class_name` | `harmful_bird` \| `safe_bird` | 이 프레임의 판정 |
-| `stable_class` | 위와 같음 \| None | 트랙 수명 동안의 다수결 |
-| `species` | str \| None | 종 (`magpie`, `crow`, …) |
-| `confidence` | float 0~1 | 신뢰도 |
-| `bbox` | BBox | 픽셀 좌표 |
-| `area` | float ≥ 0 | 박스 넓이 |
-| `lifetime_frames` | int ≥ 1 | 트랙이 이어진 프레임 수 |
+| `stable_class` | 위와 같음 \| None | 트랙의 최근 10 프레임 다수결 |
+| `species` | str \| None | 종 키 (`crow`, `magpie`, …). 트랙의 다수결 |
+| `confidence` | float 0~1 | 이 프레임의 신뢰도 |
+| `bbox`, `area` | `BBox`, float ≥ 0 | 박스와 넓이 |
+| `lifetime_frames` | int ≥ 1 | 트랙이 매칭된 프레임 수 |
 
-`class_name` 과 `stable_class` 를 따로 두는 까닭은 [`perception.md`](./perception.md)
-의 safe_bird 오탐 경과에 있다. 한 프레임의 판정이 흔들려도 트랙의 판정은 흔들리지
-않게 하려는 것이다.
-
-### 3.4 `TargetEvent` — 지금 쫓을 하나
-
-표적이 없으면 발행하지 않는다. control 은 이 이벤트가 1 초 끊기면 안전 상태로 간다.
+### 5.4 `TargetEvent` — 공통: `seq`, `ts_ns`, `session_id`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `seq`, `ts_ns` | int | 프레임 번호와 시각 |
-| `session_id` | int \| None | 운영 세션 |
 | `track_id` | int | 표적 트랙 |
-| `class_name` | `harmful_bird` \| `safe_bird` | 트랙의 판정 |
-| `threat_score` | float 0~1 | 표적 선정 점수 |
-| `confidence` | float 0~1 | 신뢰도 |
-| `center_x`, `center_y` | float | 박스 중심(픽셀) |
-| `bbox` | BBox | 픽셀 좌표 |
-| `lifetime_frames` | int ≥ 1 | 트랙이 이어진 프레임 수 |
-| `zoom_level` | float ≥ 1 | 현재 줌 배율 |
+| `class_name` | `harmful_bird` \| `safe_bird` | 트랙의 `stable_class` |
+| `threat_score`, `confidence` | float 0~1 | 표적 선정 점수, 신뢰도 |
+| `center_x`, `center_y`, `bbox` | float, float, `BBox` | 박스 중심과 박스 |
+| `lifetime_frames` | int ≥ 1 | 트랙이 매칭된 프레임 수 |
+| `zoom_level` | float ≥ 1.0 | 줌 배율. 운영 구성에서는 1.0 |
 
-### 3.5 `TrackLostEvent` — 트랙을 버렸다
+### 5.5 `SoundEvent` — 공통: `seq`, `ts_ns`, `session_id`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `ts_ns` | int | 버린 시각 |
-| `session_id` | int \| None | 운영 세션 |
-| `track_id` | int | 버린 트랙 |
-| `last_seen_seq` | int | 마지막으로 매칭된 프레임 번호 |
-| `last_class_name` | `harmful_bird` \| `safe_bird` \| None | 버릴 때의 판정 |
+| `class_name` | Literal 6 종 | `harmful_call`, `safe_call`, `mechanical`, `other` 는 마이크 분류. `predator_sound`, `predator_call` 은 천적음 재생 기록이고 api 는 `predator_sound` 를 쓴다 |
+| `confidence` | float 0~1 | 신뢰도. probe 이벤트는 0.0 이고 천적음 판정은 이를 건너뛴다 |
+| `species` | str \| None | 종 키. 영상과 같은 키를 쓴다. 재생 기록에서는 대상 종 |
+| `raw_label`, `raw_rms`, `raw_peak` | str \| None, float \| None | 분류기의 top-1 이름과 입력 레벨. bd-audio 만 채운다 |
+| `trigger_source`, `trigger_track_id` | `vision` \| `audio` \| None, int \| None | 재생 기록 전용. 재생을 일으킨 경로와, 영상이 일으켰을 때 그 트랙 |
+| `doa_azimuth_deg` | float 0 ≤ x < 360 \| None | 도래 방향. 마이크 어레이용 예약 필드이고 현재 None |
 
-recorder 는 이 이벤트로 "그 트랙에 쏜 명령이 새를 쫓았다"고 표시한다. 새가 떠난
-이유는 가리지 않는다. 화각 밖으로 걸어 나가도 쫓아낸 것으로 센다. 그래서 일일
-보고서의 쫓아냄 비율은 [`results.md`](./results.md) 에 적은 단서와 함께 읽어야 한다.
-
-### 3.6 `SoundEvent` — 들은 소리, 그리고 낸 소리
+### 5.6 `CommandLog` — 공통: `seq`, `ts_ns` (`execution_ts_ns` 와 같은 값), `session_id`
 
 | 필드 | 타입 | 뜻 |
 |---|---|---|
-| `seq`, `ts_ns` | int | 발행자 자체 번호와 시각 |
-| `session_id` | int \| None | 운영 세션 |
-| `class_name` | 아래 여섯 중 하나 | 분류 |
-| `confidence` | float 0~1 | 신뢰도 |
-| `doa_azimuth_deg` | float \| None | 소리가 온 방향. 지금은 항상 비어 있다 |
-| `species` | str \| None | 종. 영상 쪽과 같은 키를 쓴다 |
-| `raw_label` | str \| None | 분류기의 원래 top-1 이름 |
-| `raw_rms`, `raw_peak` | float \| None | 입력 레벨. 마이크 진단용 |
-| `trigger_source` | `vision` \| `audio` \| None | 천적음을 일으킨 경로 |
-| `trigger_track_id` | int \| None | 영상이 일으켰을 때 그 트랙 |
-
-`class_name` 은 `harmful_call`, `safe_call`, `mechanical`, `other`(이상 마이크 분류),
-`predator_sound`, `predator_call`(이상 스피커 재생) 가운데 하나다.
-
-뒤의 두 필드는 나중에 붙였다. 천적음은 영상 탐지로도, 마이크가 들은 울음으로도
-나간다. 둘을 구분해 두지 않으면 마이크가 일으킨 재생이 영상 트랙의 반응 시간에
-잘못 붙는다. 기본값이 있는 선택 필드로 더했기 때문에 기존 발행자는 고치지 않아도
-됐다.
-
-### 3.7 `CommandLog` — 보낸 명령의 기록
-
-| 필드 | 타입 | 뜻 |
-|---|---|---|
-| `seq` | int | bd-control 의 명령 번호 |
-| `ts_ns` | int | `execution_ts_ns` 와 같은 값 |
-| `session_id` | int \| None | 운영 세션 |
-| `command_type` | 아래 목록 | 명령 종류 |
-| `command_ts_ns` | int | 명령을 보내기 직전 |
-| `execution_ts_ns` | int | 장치 호출이 돌아온 직후 |
-| `response_time_ms` | float ≥ 0 | 둘의 차이 |
-| `target_x`, `target_y` | int \| None | 겨눈 좌표 |
-| `zoom_level` | float \| None | 줌 배율 |
+| `command_type` | `CommandType` | 아래 표 |
+| `command_ts_ns`, `execution_ts_ns` | int | 장치 호출 직전과, 호출이 돌아온 직후 (벽시계) |
+| `response_time_ms` | float ≥ 0 | 두 시각의 차. 명령 하나의 왕복 시간이다 (통합 시험 평균 1.87 ms). 탐지에서 방제까지의 반응 시간(평균 426 ms)은 이 필드가 아니라 DB 의 세 시각으로 계산한다 ([`evaluation.md`](./evaluation.md)) |
+| `target_x`, `target_y`, `zoom_level` | int \| None, float \| None | 겨눈 좌표와 줌 배율 |
 | `pwm_value` | int 0~255 \| None | 레이저 세기 |
-| `error` | str \| None | 실패했을 때 사유 |
-| `track_id` | int \| None | 자동 추적일 때 대상 트랙. 수동과 안전 상태는 비어 있다 |
+| `error` | str \| None | 장치 호출이 실패했을 때의 사유 |
+| `track_id` | int \| None | 자동 추적의 대상 트랙. 수동 조작과 `SAFE_STATE` 는 None |
 
-명령 종류는 `PTZ_MOVE`, `PTZ_STOP`, `LASER_ON`, `LASER_OFF`, `LASER_PWM`, `ZOOM_MOVE`,
-`FOCUS_MOVE`, `STEP_MOVE`, `STEP_STOP`, `AF_RUN`, `SOUND_PLAY`, `MCU_RESET`,
-`SAFE_STATE` 등이다.
+| `command_type` | 뜻 |
+|---|---|
+| `PTZ_MOVE`, `PTZ_STOP` | 팬·틸트 이동과 정지 |
+| `LASER_ON`, `LASER_OFF`, `LASER_PWM` | 레이저 켜기, 끄기, 세기 지정 |
+| `ZOOM_MOVE`, `STEP_MOVE`, `STEP_STOP` | 카메라 줌, 렌즈 스텝모터 이동과 정지 |
+| `AF_RUN`, `MCU_RESET` | 오토포커스 실행, 제어보드 비상 상태 해제 |
+| `SAFE_STATE` | 팬·틸트 정지와 레이저 off 의 안전 상태를 적용한 기록 (표적 타임아웃, 종료) |
+| `FOCUS_MOVE`, `SOUND_PLAY`, `RP2040_PING` | 예약. 운영 구성에 발행자가 없다 |
 
-`response_time_ms` 는 명령 하나를 보내고 답을 받는 데 걸린 시간이다. 일일 보고서의
-"평균 응답 1.87 ms" 가 이 값의 평균이다. 시험 표의 "방제 반응 시간 426 ms" 는 다른
-것으로, 새가 처음 탐지된 때부터 보드가 답할 때까지다. 같은 "응답"이라는 말이 두
-자릿수 넘게 갈리는 이유가 이것이고, 426 ms 의 대부분은 3 프레임 연속 확인에 쓰인다.
+### 5.7 `PtzManualCommand` — 공통: `ts_ns`
 
-### 3.8 `PtzManualCommand` — 대시보드의 수동 조작
-
-`kind` 에 따라 쓰는 필드가 다르다.
-
-| `kind` | 쓰는 필드 | 뜻 |
+| `kind` | 쓰는 필드 | 기록되는 `command_type` |
 |---|---|---|
-| `move` | `pan`, `tilt` (−63 ~ +63) | 짐벌 이동 |
-| `stop` | — | 짐벌 정지 |
-| `zoom` | `zoom_direction` (+1 망원, −1 광각, 0 정지) | 카메라 광학 줌 |
-| `step` | `step_axis`, `step_dir`, `step_count`, `step_speed_hz` | 렌즈 줌·포커스 스텝모터 |
-| `af` | — | 오토포커스 한 번 |
-| `mcu_reset` | — | 제어보드 비상 상태 해제 |
+| `move` | `pan`, `tilt` (−63 ~ +63) | `PTZ_MOVE`, 둘 다 0 이면 `PTZ_STOP` |
+| `stop` | — | `PTZ_STOP` |
+| `zoom` | `zoom_direction` (+1 망원, −1 광각, 0 정지) | `ZOOM_MOVE` |
+| `step` | `step_axis` (0 줌, 1 포커스), `step_dir` (−1, +1, 0 은 전체 정지), `step_count`, `step_speed_hz` (half-step 단위) | `STEP_MOVE`, `STEP_STOP` |
+| `af` | — | `AF_RUN` |
+| `mcu_reset` | — | `MCU_RESET` |
 
-모든 종류에 `ts_ns` 가 붙는다.
+### 5.8 `TrackLostEvent`, `FocusScoreEvent`, `Heartbeat`, `FusionMatch`
 
-### 3.9 `FocusScoreEvent` — 화면 가운데의 선명도
-
-| 필드 | 타입 | 뜻 |
-|---|---|---|
-| `seq`, `ts_ns` | int | 프레임 번호와 시각 |
-| `score` | float | 가운데 영역의 Laplacian 분산. 클수록 선명 |
-
-절댓값은 카메라와 해상도, 압축에 따라 달라진다. 임계값으로 쓰지 않고, 오토포커스가
-스윕하면서 앞뒤 값을 비교하는 데만 쓴다. [`autofocus.md`](./autofocus.md) 참조.
-
-### 3.10 `Heartbeat` — 살아 있다는 신호
-
-| 필드 | 타입 | 뜻 |
-|---|---|---|
-| `seq`, `ts_ns` | int | 자체 번호와 시각 |
-| `service` | str | 서비스 이름 |
-| `pid` | int | 프로세스 번호 |
-| `status` | `ok` \| `degraded` \| `stopping` | 상태 |
-| `fps` | float \| None | 처리 속도 (해당하는 서비스만) |
-
-### 3.11 `FusionMatch` — 영상과 음향의 결합 (운영 미사용)
-
-| 필드 | 타입 | 뜻 |
-|---|---|---|
-| `ts_ns` | int | 결합 시각 |
-| `session_id` | int \| None | 운영 세션 |
-| `species` | str \| None | 종 |
-| `domain` | `harmful_bird` \| `safe_bird` \| None | 판정 |
-| `detection_id`, `sound_event_id` | int \| None | 근거가 된 탐지와 음향 이벤트 |
-| `vision_conf`, `audio_conf` | float \| None | 각 신뢰도 |
-| `fused_conf` | float 0~1 | 결합 신뢰도 |
-| `combine_method` | str | 결합 방식. 기본 `max` |
-| `ontology_version` | int | 종 목록 버전 |
-
-영상만, 음향만, 둘 다의 세 경우를 한 스키마로 표현한다.
+| 이벤트 | 필드 |
+|---|---|
+| `TrackLostEvent` | `ts_ns`, `session_id`, `track_id` (int), `last_seen_seq` (int. 마지막으로 매칭된 프레임 번호), `last_class_name` (`harmful_bird` \| `safe_bird` \| None. 폐기 시점의 `stable_class`) |
+| `FocusScoreEvent` | `seq`, `ts_ns`, `score` (float. 프레임 중앙 1/3 영역의 Laplacian 분산. 절댓값이 아니라 스윕 안의 상대 비교에 쓴다. [`autofocus.md`](./autofocus.md)) |
+| `Heartbeat` | `seq`, `ts_ns`, `service` (str), `pid` (int), `status` (`ok` \| `degraded` \| `stopping`), `fps` (float \| None) |
+| `FusionMatch` | `ts_ns`, `session_id`, `species`, `domain`, `detection_id`, `sound_event_id`, `vision_conf`, `audio_conf`, `fused_conf` (0~1), `combine_method` (기본 `max`), `ontology_version` (기본 1). 영상만, 음향만, 둘 다의 세 경우를 한 스키마로 표현한다 |
 
 ---
 
-## 4. gRPC — 프레임을 보내고 박스를 받는다
+## 6. gRPC 서비스
 
-capture 와 추론 서버 사이만 gRPC 다. 한 서비스 정의로 두 가지 배치를 받는다.
-
-| 배치 | 프레임을 보내는 법 |
-|---|---|
-| 같은 보드 | 공유 메모리에 쓰고 `shm_name`, `shm_offset`, `shm_size` 만 보낸다. `payload` 는 비운다 |
-| 다른 장비 | H.264 로 인코딩해 `payload` 에 싣는다. `shm_*` 는 비운다 |
-
-운영은 앞의 것이다. 뒤의 것은 추론을 외부 GPU 로 옮길 때를 위해 열어 둔 자리다.
-어느 쪽이든 perception 은 `inference.raw` 만 보므로 코드가 바뀌지 않는다.
+| RPC | 형태 | 용도 |
+|---|---|---|
+| `DetectStream` | 양방향 스트림 `FrameMsg` → `DetectionMsg` | 운영 경로. capture 가 호출한다 |
+| `DetectOnce` | unary | 단발 추론 |
+| `GetModelInfo` | unary | 모델 이름, 버전, 입력 크기, 라벨 목록 |
+| `Ping` | unary | nonce 반향과 서버의 단조 시각 |
 
 ```proto
 // packages/proto/protos/inference.proto (발췌)
-service Inference {
-  rpc DetectStream(stream FrameMsg) returns (stream DetectionMsg);  // 운영 경로
-  rpc DetectOnce(FrameMsg) returns (DetectionMsg);                  // 디버깅용
-  rpc GetModelInfo(ModelInfoRequest) returns (ModelInfoResponse);   // 라벨 목록 조회
-  rpc Ping(PingRequest) returns (PingResponse);
-}
-
 message FrameMsg {
-  uint64      seq    = 1;   // 단조 증가 (드롭 추적)
-  uint64      ts_ns  = 2;   // 프레임을 잡은 시각
-  FrameFormat format = 3;
-  uint32      width  = 4;
-  uint32      height = 5;
-  bytes  payload    = 6;    // 다른 장비일 때
-  string shm_name   = 7;    // 같은 보드일 때
+  uint64      seq        = 1;   // 단조 증가 시퀀스
+  uint64      ts_ns      = 2;   // CLOCK_MONOTONIC ns
+  FrameFormat format     = 3;
+  uint32      width      = 4;
+  uint32      height     = 5;
+  bytes  payload    = 6;        // 전송 모드 A: 인라인
+  string shm_name   = 7;        // 전송 모드 B: 공유 메모리 참조
   uint64 shm_offset = 8;
   uint32 shm_size   = 9;
   Rect   roi        = 10;
 }
 
 message DetectionMsg {
-  uint64       seq           = 1;   // 대응하는 FrameMsg.seq
-  uint64       ts_ns         = 2;   // 추론이 끝난 시각
-  uint64       latency_us    = 3;
-  repeated Box boxes         = 4;   // x1, y1, x2, y2, cls, conf
-  uint32       model_version = 5;
-  string       backend       = 6;
+  uint64        seq            = 1;   // 대응되는 FrameMsg.seq
+  uint64        ts_ns          = 2;   // 추론 완료 시각
+  uint64        latency_us     = 3;
+  repeated Box  boxes          = 4;
+  uint32        model_version  = 5;
+  string        backend        = 6;
 }
 ```
 
-`DetectStream` 은 프레임마다 답이 하나씩 온다고 약속하지 않는다. 모델이 느리면 건너뛸
-수 있고, 그래서 답에 `seq` 를 실어 어느 프레임의 것인지 맞춘다.
-
-박스의 `cls` 는 모델의 클래스 번호 그대로다. 번호를 종으로 바꾸는 표는 perception 이
-들고 있어서, 모델을 바꿔 클래스 구성이 달라져도 메시지 정의는 그대로였다.
-`GetModelInfo` 는 서버에 구현해 두었지만 운영 경로에서는 부르지 않는다.
+| 규칙 | 내용 |
+|---|---|
+| 운영 구성의 요청 | `format = FRAME_FORMAT_RAW_BGR`, `shm_*` 를 채우고 `payload` 는 비운다 |
+| 서버의 프레임 선택 | `shm_name` 이 있으면 공유 메모리에서, 없으면 `payload` 에서 읽는다. `payload` 길이는 `height × width × 3` 이어야 한다 |
+| 응답 결합 | `seq` 로 한다. 계약은 요청마다 응답 1 건을 보장하지 않는다. 현재 서버는 요청 순서대로 1 건씩 낸다 |
+| `Box` | `x1`, `y1`, `x2`, `y2` (float, 원본 프레임 픽셀), `cls` (uint32), `conf` (float). `cls` 는 모델의 클래스 번호이고 종·도메인 매핑은 perception 의 label map 이 한다. 모델의 클래스 구성이 바뀌어도 메시지 정의는 그대로다 |
+| 범위 | 구현된 형식은 `RAW_BGR` 이다. `RAW_RGB`, `NV12`, `H264`, `H265`, `JPEG` 는 enum 에 예약돼 있다 |
 
 ---
 
-## 5. 공유 메모리 — 화소는 복사하지 않는다
-
-1280×720 BGR 한 장은 약 2.8 MB 다. 이것을 초당 다섯 장씩 소켓으로 세 프로세스에
-보내는 대신, capture 가 공유 메모리의 고정 슬롯 링에 쓰고 나머지는 붙어서 읽는다.
+## 7. 공유 메모리 링
 
 | 항목 | 값 |
 |---|---|
-| 슬롯 수 | 8 |
-| 쓰는 쪽 | bd-capture 하나 |
-| 읽는 쪽 | bd-inference, bd-recorder, bd-api |
-| 위치를 알리는 것 | gRPC `FrameMsg` 와 ZeroMQ `frame.ready` |
+| 구현 | `bd_shmframe.FrameRing`. POSIX 공유 메모리 세그먼트 하나 |
+| 이름 | `bdcap_main` (`/dev/shm/bdcap_main`) |
+| 슬롯 | 8 개. 크기는 `max_width × max_height × channels` 로 고정 |
+| 운영 크기 | 1280 × 720 × 3 = 2,764,800 B/슬롯, 전체 22,118,400 B |
+| 프레임 형식 | uint8, HWC, BGR. 세그먼트에 헤더는 없고 메타데이터는 메시지로 간다 |
+| 슬롯 위치 | `offset = slot × slot_bytes`. 다음 슬롯은 `(slot + 1) mod slots` |
+| writer / reader | bd-capture 하나 / bd-inference, bd-recorder, bd-api |
+| 참조의 수명 | 슬롯 수 ÷ 프레임률 = 8 ÷ 5 fps = 1.6 초 |
 
-읽는 쪽이 받은 화소는 복사본이 아니라 창(view)이다. 슬롯이 한 바퀴 돌아 덮어쓰이기
-전까지만 유효하므로, 오래 들고 있을 프레임은 읽는 쪽이 복사한다. 5 fps 에 슬롯 8 개면
-한 슬롯이 1.6 초 뒤에 덮어쓰인다.
-
-이 구조에서 두 번 넘어졌다.
-
-- **종료할 때 남는다.** capture 가 gRPC 응답을 기다리다 종료 신호를 놓치면 공유
-  메모리가 지워지지 않고 남았다. 응답 소비를 별도 스레드로 빼서 종료 신호가 0.5 초
-  안에 처리되게 고쳤고, systemd 가 종료 뒤에 한 번 더 지운다.
-- **다시 만들면 옛것을 읽는다.** capture 가 재시작해 같은 이름으로 다시 만들면,
-  이름으로 붙어 있던 recorder 는 지워진 옛 메모리를 계속 읽었다. 화면이 멈춘 채
-  녹화되는 것으로 드러났다(2026-11-08). 지금은 다시 붙고, 회귀 테스트가 있다.
-
----
-
-## 6. 브라우저로 가는 것
-
-bd-api 가 ZeroMQ 이벤트를 WebSocket 으로 옮긴다. 본문은 JSON 이고 껍데기는 하나다.
-
-```json
-{"topic": "perception.detection", "event": {"seq": 1234, "track_id": 7, "...": "..."}}
+```mermaid
+sequenceDiagram
+    participant CAP as bd-capture
+    participant SHM as 공유 메모리 링
+    participant INF as bd-inference
+    participant RD as bd-recorder · bd-api
+    participant PER as bd-perception
+    CAP->>SHM: 프레임 N 을 다음 슬롯에 쓴다
+    CAP->>RD: frame.ready seq=N, 슬롯 참조
+    CAP->>INF: FrameMsg seq=N, 슬롯 참조
+    RD->>SHM: attach, 읽기, close
+    INF->>SHM: attach, 복사, close
+    Note over INF: letterbox, TensorRT, NMS
+    INF-->>CAP: DetectionMsg seq=N, ts_ns=추론 완료 시각
+    CAP->>PER: inference.raw seq=N
+    PER->>RD: perception.detection seq=N
+    Note over RD: seq 로 프레임과 탐지를 결합한다
+    Note over CAP,SHM: 프레임 N+8 이 같은 슬롯을 덮어쓴다
 ```
 
-`event` 안은 3 절의 필드 그대로다. 대시보드가 박스를 그리고 로그를 채우는 데 쓴다.
-영상과 박스의 시차를 맞추는 방법은 [`dashboard.md`](./dashboard.md) 에 있다.
+동시성 규칙은 다음과 같다. lock 과 seqlock 을 두지 않고 순서와 수명으로 일관성을 지킨다.
+
+1. **writer 는 하나다.** `write` 는 dtype(uint8), 차원(3), 채널 수, 최대 크기를 검사하고
+   위반이면 예외를 낸다.
+2. **참조는 쓰기가 끝난 뒤에 발행하고, reader 는 받은 즉시 읽는다.** reader 가 쓰는 중인
+   슬롯을 보는 경우가 없다. 슬롯은 8 프레임 뒤에 덮어쓰인다.
+3. **reader 는 프레임마다 이름으로 attach 하고, 읽은 뒤 close 한다.** 핸들을 캐시하지 않는다.
+   capture 가 재시작해 같은 이름의 세그먼트를 다시 만들어도 reader 는 다음 프레임부터 새
+   세그먼트를 읽는다.
+4. **close 뒤에 쓸 화소는 복사한다.** inference 는 프레임을 복사해 전처리하고, recorder 는
+   링 버퍼에 복사하며, api 는 close 전에 JPEG 로 인코딩한다.
+5. **세그먼트의 생성과 제거는 owner 만 한다.** capture 는 기동할 때 같은 이름의 남은
+   세그먼트를 지우고 새로 만들며(`force=True`), 종료할 때 unlink 한다. owner 가 아닌
+   프로세스의 `unlink` 는 `RuntimeError` 다.
 
 ---
 
-## 7. 스키마를 바꿀 때
+## 8. WebSocket 봉투와 스트림 헤더
 
-모르는 필드를 거부하게 해 두었으므로, 필드 하나를 더하면 옛 코드로 도는 구독자는
-그 이벤트를 전부 버린다. 엄격한 쪽을 고른 이유는 반대의 경우가 더 나쁘기 때문이다.
-필드 이름을 잘못 쓴 발행자가 조용히 기본값을 내보내는 것을 막는다.
+| 항목 | 값 |
+|---|---|
+| 경로 | `/ws/events` |
+| 방향 | 서버 → 클라이언트. 클라이언트가 보낸 메시지는 읽지 않는다 |
+| 봉투 | `{"topic": <토픽 문자열>, "event": <이벤트의 model_dump(mode="json")>}` |
+| 실리는 토픽 (운영 구성) | `perception.detection`, `perception.target`, `control.command` |
+| 순서 | ZeroMQ 수신 순서 그대로. 재전송과 과거 재생은 없다 |
+| 인증 | 접근 제어를 켠 구성에서는 핸드셰이크에서 검사하고, 실패하면 close code 4401 로 닫는다 |
 
-대신 다음을 지킨다.
+```json
+{"topic": "perception.detection", "event": {"seq": 1234, "ts_ns": 52301112233445, "session_id": null, "track_id": 7, "class_name": "harmful_bird", "stable_class": "harmful_bird", "species": "magpie", "confidence": 0.81, "bbox": {"x1": 512.0, "y1": 300.5, "x2": 548.0, "y2": 341.0}, "area": 1458.0, "lifetime_frames": 5}}
+```
 
-1. 이벤트를 주고받는 서비스는 같은 이미지에서 돈다. 이미지를 다시 만들고 스택을
-   통째로 재시작하면 양쪽이 함께 바뀐다. 추론 서버만 GPU 용 이미지를 따로 쓰는데,
-   이쪽이 ZeroMQ 로 내는 것은 `Heartbeat` 하나다.
-2. 새 필드는 기본값이 있는 선택 필드로 더한다. 3.6 의 `trigger_source` 가 그 예다.
-3. 이벤트를 새로 만들면 codec 의 등록표에 올린다. 빠뜨리면 받는 쪽이 토픽을 찾지
-   못해 바로 드러난다.
-4. 스키마와 직렬화는 왕복 테스트가 있다. [`testing.md`](./testing.md) 참조.
+영상과 박스를 한 채널로 받는 `/stream/sync.mjpeg` 는 `multipart/x-mixed-replace; boundary=frame`
+이다. 파트마다 JPEG 한 장과 아래 헤더가 붙는다. `/stream/sync.jpg` 는 같은 헤더를 응답 헤더로 낸다 ([`dashboard.md`](./dashboard.md)).
+
+| 헤더 | 뜻 |
+|---|---|
+| `X-Seq`, `X-Ts-Ns` | 프레임 번호와 `frame.ready` 의 `ts_ns` |
+| `X-W`, `X-H` | 출력 프레임 크기. 운영 설정은 폭 800 |
+| `X-Hold-Ms` | 탐지를 기다리며 프레임을 붙든 시간. 운영 설정 450 |
+| `X-Dets` | 그 프레임의 탐지 목록. 한 줄 ASCII JSON 배열이고 원소는 `tid`, `cls`, `sp`, `conf`, `x1`, `y1`, `x2`, `y2` (출력 좌표계) |
+| 질의 `burn=1` | 서버가 박스를 화소에 그려서 낸다 |
+
+---
+
+## 9. 스키마 변경 규칙
+
+| 변경 | 규칙 |
+|---|---|
+| 필드 추가 | 기본값이 있는 선택 필드로 더한다. 기존 발행자는 고치지 않아도 된다 |
+| 배포 | `extra="forbid"` 이므로 발행자와 구독자는 같은 버전이어야 한다. 이벤트를 주고받는 여섯 컨테이너는 같은 이미지에서 돌고, 이미지 재빌드와 스택 재시작으로 함께 바뀐다. 추론 이미지가 ZeroMQ 로 내는 것은 `Heartbeat` 하나다 |
+| 이벤트 추가 | `Topic` 에 값을 더하고, 이벤트 클래스에 `topic` 을 지정하고, codec 등록표에 올린다. 등록이 빠지면 `decode` 가 `KeyError` 를 낸다 |
+| Literal 값 추가 | `class_name`, `command_type`, `kind`, `status` 는 닫힌 집합이다. 새 값은 `events.py` 의 Literal 에 먼저 더한다 |
+| proto | 새 필드는 새 번호로 더한다. 패키지 이름이 버전(`v1`)을 가진다 |
+| DB 반영 | 이벤트 필드를 저장하려면 `bd_storage` 에 컬럼 추가 마이그레이션을 더한다 ([`architecture.md`](./architecture.md) 6 절) |
+| 테스트 | 스키마 검증과 encode → decode 왕복 테스트가 있다 ([`testing.md`](./testing.md)) |
+| 엄격한 검증의 근거 | 오류의 위치다. 필드 이름이 틀린 메시지가 기본값으로 조용히 통과하지 않고 수신 지점에서 검증 오류로 드러난다 |
+
+---
+
+## 10. 관련 문서
+
+- [`architecture.md`](./architecture.md) — 프로세스 구조, 토폴로지와 포트, 배포, 저장, 런타임 설정
+- [`perception.md`](./perception.md) · [`control.md`](./control.md) · [`audio.md`](./audio.md) ·
+  [`recorder.md`](./recorder.md) — 이벤트를 내고 받는 프로세스의 설계
+- [`dashboard.md`](./dashboard.md) · [`../firmware/esp32s3-ctrl.md`](../firmware/esp32s3-ctrl.md) — WebSocket 과 동기 스트림을 쓰는 화면, 제어보드 시리얼(hwlink) 프레임
+- [`evaluation.md`](./evaluation.md) · [`results.md`](./results.md) · [`testing.md`](./testing.md) — 반응 시간 산출, 시험 결과, 테스트
